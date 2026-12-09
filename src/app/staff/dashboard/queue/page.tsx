@@ -1,19 +1,27 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   Building2,
+  CalendarClock,
   Check,
   CheckCircle2,
   Clock,
   Filter,
+  Phone,
   Play,
   RefreshCw,
+  Search,
   User,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import supabase from '@/lib/supabaseClient';
+import { playOrderAlertChime, useOrderSoundAlert } from '@/lib/orderAlertSound';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import {
   isAcceptedOrConfirmedStatus,
   isCancelledStatus,
@@ -41,7 +49,6 @@ interface QueueItem {
   statusName: string;
   statusStep: 'pending' | 'accepted' | 'in_progress' | 'ready' | 'completed' | 'cancelled';
   createdAtMs: number;
-  elapsedMinutes: number;
   notes?: string | null;
 }
 
@@ -102,19 +109,34 @@ export default function DepartmentQueuePage() {
   const [items, setItems] = useState<QueueItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
-    'active' | 'pending' | 'accepted' | 'in_progress' | 'ready' | 'completed'
+    'active' | 'pending' | 'accepted' | 'in_progress' | 'ready' | 'completed' | 'cancelled'
   >('active');
   const [deptFilter, setDeptFilter] = useState<string>('All');
+  const [entityFilter, setEntityFilter] = useState<'all' | 'order' | 'service_request'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [userDepts, setUserDepts] = useState<{ id: number; name: string }[]>([]);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'live' | 'reconnecting'>('live');
+  const [pendingCancelItem, setPendingCancelItem] = useState<QueueItem | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const searchInputId = useId();
+  const { soundEnabled, toggleSound } = useOrderSoundAlert();
+  const soundEnabledRef = useRef(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
 
   const lookupsLoadedRef = useRef(false);
   const statusMapRef = useRef<Map<number, string>>(new Map());
   const tableMapRef = useRef<Map<string, string>>(new Map());
   const deptMapRef = useRef<Map<number, string>>(new Map());
   const inFlightRef = useRef(false);
+  const canViewOrdersRef = useRef(true);
+  const seenItemKeysRef = useRef<Set<string>>(new Set());
+  const initialLoadDoneRef = useRef(false);
 
   const ensureLookupCaches = useCallback(async () => {
     if (lookupsLoadedRef.current) return;
@@ -156,11 +178,15 @@ export default function DepartmentQueuePage() {
           ? `/api/service-requests?departmentId=${encodeURIComponent(String(selectedDepartmentId))}`
           : '/api/service-requests';
 
+        const ordersPromise = canViewOrdersRef.current
+          ? fetch('/api/orders/department', {
+              headers: authHeaders,
+              cache: 'no-store',
+            })
+          : Promise.resolve(null);
+
         const [ordersRes, requestsRes] = await Promise.all([
-          fetch('/api/orders/department', {
-            headers: authHeaders,
-            cache: 'no-store',
-          }),
+          ordersPromise,
           fetch(serviceRequestsUrl, {
             headers: authHeaders,
             cache: 'no-store',
@@ -170,7 +196,7 @@ export default function DepartmentQueuePage() {
         const queueList: QueueItem[] = [];
         const fetchErrors: string[] = [];
 
-        if (ordersRes.ok) {
+        if (ordersRes && ordersRes.ok) {
           const json = (await ordersRes.json()) as { orders?: DepartmentOrderRow[] };
           const orders = json.orders || [];
 
@@ -199,7 +225,6 @@ export default function DepartmentQueuePage() {
               const step = mapStatusToQueueStep(o.status_id, statusName);
               const parsedMs = o.created_at ? new Date(o.created_at).getTime() : NaN;
               const createdAtMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-              const elapsed = Math.max(0, Math.round((Date.now() - createdAtMs) / 60000));
 
               const childItems = itemsByOrderId.get(o.id) || [];
               const details = childItems.map((ci) => {
@@ -240,12 +265,11 @@ export default function DepartmentQueuePage() {
                 statusName,
                 statusStep: step,
                 createdAtMs,
-                elapsedMinutes: elapsed,
                 notes: o.notes,
               });
             });
           }
-        } else {
+        } else if (ordersRes && ordersRes.status !== 403) {
           const errPayload = (await ordersRes.json().catch(() => null)) as { error?: string } | null;
           fetchErrors.push(errPayload?.error || `Orders feed returned ${ordersRes.status}`);
         }
@@ -259,7 +283,6 @@ export default function DepartmentQueuePage() {
             const step = mapStatusToQueueStep(r.status_id, statusName);
             const parsedMs = r.created_at ? new Date(r.created_at).getTime() : NaN;
             const createdAtMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-            const elapsed = Math.max(0, Math.round((Date.now() - createdAtMs) / 60000));
 
             queueList.push({
               id: r.id,
@@ -286,7 +309,6 @@ export default function DepartmentQueuePage() {
               statusName,
               statusStep: step,
               createdAtMs,
-              elapsedMinutes: elapsed,
               notes: r.notes,
             });
           });
@@ -300,8 +322,24 @@ export default function DepartmentQueuePage() {
         );
         deduped.sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
 
+        const nextKeys = new Set(deduped.map((it) => `${it.entityType}:${it.id}`));
+        if (initialLoadDoneRef.current) {
+          const hasNewPending = deduped.some(
+            (it) =>
+              it.statusStep === 'pending' &&
+              !seenItemKeysRef.current.has(`${it.entityType}:${it.id}`)
+          );
+          if (hasNewPending && soundEnabledRef.current) {
+            playOrderAlertChime();
+          }
+        } else {
+          initialLoadDoneRef.current = true;
+        }
+        seenItemKeysRef.current = nextKeys;
+
         if (queueList.length > 0 || fetchErrors.length < 2) {
           setItems(deduped);
+          setNowMs(Date.now());
         }
         if (fetchErrors.length > 0 && !isSilent) {
           setErrorMsg(fetchErrors.join(' · '));
@@ -333,6 +371,12 @@ export default function DepartmentQueuePage() {
             const json = await res.json();
             const deptNames: string[] = json.profile?.departmentNames || [];
             const deptIds: number[] = json.profile?.departmentIds || [];
+            const allowedModules: string[] = json.profile?.allowedModules || [];
+            const roleName = String(json.profile?.role || '').toLowerCase();
+            canViewOrdersRef.current =
+              roleName === 'admin' ||
+              roleName === 'manager' ||
+              allowedModules.includes('orders');
             const combined = deptIds.map((id: number, idx: number) => ({
               id,
               name: deptNames[idx] || `Department ${id}`,
@@ -351,6 +395,10 @@ export default function DepartmentQueuePage() {
     const pollInterval = setInterval(() => {
       void fetchQueue(true);
     }, 15000);
+
+    const elapsedInterval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
 
     const handleOnline = () => {
       setConnectionStatus('live');
@@ -402,6 +450,7 @@ export default function DepartmentQueuePage() {
     return () => {
       mounted = false;
       clearInterval(pollInterval);
+      clearInterval(elapsedInterval);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -418,6 +467,7 @@ export default function DepartmentQueuePage() {
     if (updatingId === item.id) return;
     setUpdatingId(item.id);
     setErrorMsg(null);
+    setFeedbackMsg(null);
 
     try {
       const { error } = await supabase.rpc('update_entity_status', {
@@ -445,6 +495,11 @@ export default function DepartmentQueuePage() {
               : it
           )
         );
+        const folioHint =
+          nextStatusId === ORDER_STATUS_ID.COMPLETED && item.roomOrTable.startsWith('Room ')
+            ? ' Eligible stay charges auto-post to the guest folio.'
+            : '';
+        setFeedbackMsg(`${item.displayNumber} (${item.guestName}) marked ${nextStepName}.${folioHint}`);
       }
       await fetchQueue(true);
     } catch {
@@ -455,37 +510,53 @@ export default function DepartmentQueuePage() {
     }
   };
 
-  const filteredItems = useMemo(() => {
-    const filtered = items.filter((it) => {
+  const scopedItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return items.filter((it) => {
       if (deptFilter !== 'All' && it.departmentName !== deptFilter) {
         return false;
       }
+      if (entityFilter !== 'all' && it.entityType !== entityFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const detailMatch = it.details.some((d) => d.name.toLowerCase().includes(q));
+      return (
+        detailMatch ||
+        [it.displayNumber, it.title, it.guestName, it.roomOrTable, it.departmentName, it.phone, it.notes]
+          .filter((v): v is string => Boolean(v))
+          .some((v) => v.toLowerCase().includes(q))
+      );
+    });
+  }, [items, deptFilter, entityFilter, searchQuery]);
+
+  const filteredItems = useMemo(() => {
+    const filtered = scopedItems.filter((it) => {
       if (activeTab === 'active') {
         return it.statusStep !== 'completed' && it.statusStep !== 'cancelled';
       }
       return it.statusStep === activeTab;
     });
 
-    if (activeTab === 'completed') {
+    if (activeTab === 'completed' || activeTab === 'cancelled') {
       return [...filtered].sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id));
     }
     return filtered;
-  }, [items, deptFilter, activeTab]);
+  }, [scopedItems, activeTab]);
 
   const counts = useMemo(() => {
-    const scoped =
-      deptFilter === 'All' ? items : items.filter((i) => i.departmentName === deptFilter);
     return {
-      active: scoped.filter(
+      active: scopedItems.filter(
         (i) => i.statusStep !== 'completed' && i.statusStep !== 'cancelled'
       ).length,
-      pending: scoped.filter((i) => i.statusStep === 'pending').length,
-      accepted: scoped.filter((i) => i.statusStep === 'accepted').length,
-      in_progress: scoped.filter((i) => i.statusStep === 'in_progress').length,
-      ready: scoped.filter((i) => i.statusStep === 'ready').length,
-      completed: scoped.filter((i) => i.statusStep === 'completed').length,
+      pending: scopedItems.filter((i) => i.statusStep === 'pending').length,
+      accepted: scopedItems.filter((i) => i.statusStep === 'accepted').length,
+      in_progress: scopedItems.filter((i) => i.statusStep === 'in_progress').length,
+      ready: scopedItems.filter((i) => i.statusStep === 'ready').length,
+      completed: scopedItems.filter((i) => i.statusStep === 'completed').length,
+      cancelled: scopedItems.filter((i) => i.statusStep === 'cancelled').length,
     };
-  }, [items, deptFilter]);
+  }, [scopedItems]);
 
   const uniqueDepts = useMemo(() => {
     const set = new Set<string>([
@@ -560,6 +631,25 @@ export default function DepartmentQueuePage() {
 
           <button
             type="button"
+            onClick={toggleSound}
+            aria-pressed={soundEnabled}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border transition-colors ${
+              soundEnabled
+                ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-white text-[#52645D] border-[#D5CCB9] hover:bg-[#F5F0E6]'
+            }`}
+            title="Toggle sound alert for new incoming requests"
+          >
+            {soundEnabled ? (
+              <Volume2 className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5 text-[#52645D]" aria-hidden="true" />
+            )}
+            <span>{soundEnabled ? 'Sound On' : 'Muted'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => fetchQueue()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-[#163D32] bg-white border border-[#D5CCB9] rounded-xl shadow-xs hover:bg-[#F5F0E6] transition-colors"
           >
@@ -571,6 +661,81 @@ export default function DepartmentQueuePage() {
           </button>
         </div>
       </div>
+
+      {/* Search & Queue Type Filters */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <label htmlFor={searchInputId} className="sr-only">
+            Search queue by number, guest, room, table, phone, or item
+          </label>
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#7A5A27]"
+            aria-hidden="true"
+          />
+          <input
+            id={searchInputId}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search #, guest, room, table, or item..."
+            className="w-full rounded-xl border border-[#D5CCB9] bg-white py-2 pl-9 pr-8 text-xs font-medium text-[#163D32] focus:border-[#163D32] focus:outline-none focus:ring-2 focus:ring-[#C5A46D]/30"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear queue search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#52645D] hover:text-[#163D32]"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 rounded-xl bg-white border border-[#E6DFD1] p-1 w-fit">
+          {(
+            [
+              { id: 'all', label: 'All Types' },
+              { id: 'order', label: 'Dining Orders' },
+              { id: 'service_request', label: 'Service Requests' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setEntityFilter(opt.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                entityFilter === opt.id
+                  ? 'bg-[#163D32] text-[#F5F0E6]'
+                  : 'text-[#52645D] hover:bg-[#F5F0E6]'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {feedbackMsg && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-emerald-900 text-xs font-semibold"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+            <span>{feedbackMsg}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss status notification"
+            onClick={() => setFeedbackMsg(null)}
+            className="rounded-lg p-1 text-emerald-800 hover:bg-emerald-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* Alert banner */}
       {errorMsg && (
@@ -688,6 +853,21 @@ export default function DepartmentQueuePage() {
             {counts.completed}
           </span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('cancelled')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
+            activeTab === 'cancelled'
+              ? 'bg-rose-700 text-white shadow-xs'
+              : 'bg-white text-[#52645D] border border-[#E6DFD1] hover:bg-[#EDE6D8]'
+          }`}
+        >
+          <span>Cancelled</span>
+          <span className="rounded-full bg-rose-100 text-rose-900 px-1.5 py-0.5 text-[10px]">
+            {counts.cancelled}
+          </span>
+        </button>
       </div>
 
       {/* ─── QUEUE CARDS GRID ─── */}
@@ -715,7 +895,10 @@ export default function DepartmentQueuePage() {
             const isInProgress = item.statusStep === 'in_progress';
             const isReady = item.statusStep === 'ready';
             const isCompleted = item.statusStep === 'completed';
+            const isCancelled = item.statusStep === 'cancelled';
             const isBusy = updatingId === item.id;
+            const elapsedMinutes = Math.max(0, Math.round((nowMs - item.createdAtMs) / 60000));
+            const isDelayed = !isCompleted && !isCancelled && elapsedMinutes > 30;
 
             return (
               <div
@@ -725,7 +908,7 @@ export default function DepartmentQueuePage() {
                 {/* Card Top */}
                 <div className="p-5">
                   <div className="flex items-center justify-between pb-3 border-b border-[#E6DFD1]">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-mono font-bold text-[#163D32] bg-[#F5F0E6] border border-[#E6DFD1] px-2.5 py-1 rounded-lg">
                         {item.displayNumber}
                       </span>
@@ -735,19 +918,19 @@ export default function DepartmentQueuePage() {
                     </div>
 
                     <span
-                      className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
-                        item.elapsedMinutes > 30
+                      className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full shrink-0 ${
+                        isDelayed
                           ? 'bg-red-100 text-red-800 animate-pulse'
                           : 'bg-[#F5F0E6] text-[#52645D]'
                       }`}
                     >
                       <Clock className="h-3 w-3" aria-hidden="true" />
-                      {item.elapsedMinutes}m ago
+                      {elapsedMinutes}m ago
                     </span>
                   </div>
 
                   {/* Department & Guest info */}
-                  <div className="py-2.5 flex items-center justify-between text-xs">
+                  <div className="py-2.5 flex items-center justify-between gap-2 text-xs">
                     <span className="inline-flex items-center gap-1 font-semibold text-[#52645D]">
                       <Building2 className="h-3.5 w-3.5 text-[#7A5A27]" aria-hidden="true" />{' '}
                       {item.departmentName}
@@ -756,6 +939,24 @@ export default function DepartmentQueuePage() {
                       <User className="h-3.5 w-3.5 text-[#7A5A27]" aria-hidden="true" />{' '}
                       {item.guestName}
                     </span>
+                  </div>
+
+                  {/* Requested Schedule & Guest Phone */}
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#52645D]">
+                    <span className="inline-flex items-center gap-1 font-medium">
+                      <CalendarClock className="h-3 w-3 text-[#7A5A27]" aria-hidden="true" />
+                      {item.entityType === 'service_request' ? 'Requested: ' : 'Placed: '}
+                      <strong className="text-[#163D32]">{item.dateOrTime}</strong>
+                    </span>
+                    {item.phone && (
+                      <a
+                        href={`tel:${item.phone}`}
+                        className="inline-flex items-center gap-1 font-bold text-[#163D32] hover:text-[#7A5A27] underline-offset-2 hover:underline"
+                      >
+                        <Phone className="h-3 w-3 text-[#7A5A27]" aria-hidden="true" />
+                        {item.phone}
+                      </a>
+                    )}
                   </div>
 
                   {/* Title & Items List */}
@@ -792,7 +993,7 @@ export default function DepartmentQueuePage() {
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => handleTransition(item, 7, 'Accepted')}
+                        onClick={() => handleTransition(item, ORDER_STATUS_ID.ACCEPTED, 'Accepted')}
                         className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-xl shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept Request
@@ -801,7 +1002,7 @@ export default function DepartmentQueuePage() {
                         type="button"
                         aria-label={`Decline and cancel ${item.displayNumber}`}
                         disabled={isBusy}
-                        onClick={() => handleTransition(item, 9, 'Cancelled')}
+                        onClick={() => setPendingCancelItem(item)}
                         className="py-2 px-3 text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl transition-colors disabled:opacity-50 cursor-pointer"
                         title="Decline / Cancel"
                       >
@@ -814,7 +1015,7 @@ export default function DepartmentQueuePage() {
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => handleTransition(item, 8, 'In Progress')}
+                      onClick={() => handleTransition(item, ORDER_STATUS_ID.IN_PROGRESS, 'In Progress')}
                       className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-white bg-purple-700 hover:bg-purple-800 rounded-xl shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
                     >
                       <Play className="h-3.5 w-3.5" aria-hidden="true" /> Start Service / Prep
@@ -825,7 +1026,7 @@ export default function DepartmentQueuePage() {
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => handleTransition(item, 4, 'Ready')}
+                      onClick={() => handleTransition(item, ORDER_STATUS_ID.READY, 'Ready')}
                       className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-[#F5F0E6] bg-[#163D32] hover:bg-[#0F2D24] border border-[#C5A46D]/30 rounded-xl shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5 text-[#C5A46D]" aria-hidden="true" />{' '}
@@ -837,7 +1038,7 @@ export default function DepartmentQueuePage() {
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => handleTransition(item, 6, 'Completed')}
+                      onClick={() => handleTransition(item, ORDER_STATUS_ID.COMPLETED, 'Completed')}
                       className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" /> Mark Completed &amp;
@@ -851,12 +1052,42 @@ export default function DepartmentQueuePage() {
                       Fulfilled &amp; Closed
                     </div>
                   )}
+
+                  {isCancelled && (
+                    <div className="w-full py-1 text-center text-xs font-bold text-rose-800 flex items-center justify-center gap-1.5">
+                      <Ban className="h-4 w-4 text-rose-700" aria-hidden="true" />{' '}
+                      Declined / Cancelled
+                    </div>
+                  )}
                 </div>
               </div>
             );
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingCancelItem)}
+        title={pendingCancelItem ? `Decline ${pendingCancelItem.displayNumber}?` : 'Decline Request?'}
+        description={
+          pendingCancelItem
+            ? `Cancel ${pendingCancelItem.title} for ${pendingCancelItem.guestName} (${pendingCancelItem.roomOrTable})? Cancelled items are excluded from guest folio billing.`
+            : ''
+        }
+        confirmLabel="Confirm Cancel"
+        tone="danger"
+        busy={Boolean(pendingCancelItem && updatingId === pendingCancelItem.id)}
+        onCancel={() => {
+          if (!updatingId) setPendingCancelItem(null);
+        }}
+        onConfirm={() => {
+          const item = pendingCancelItem;
+          setPendingCancelItem(null);
+          if (item) {
+            void handleTransition(item, ORDER_STATUS_ID.CANCELLED, 'Cancelled');
+          }
+        }}
+      />
     </div>
   );
 }

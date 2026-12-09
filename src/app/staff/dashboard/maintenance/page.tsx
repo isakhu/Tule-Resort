@@ -1,17 +1,24 @@
 'use client';
 
-import React, { FormEvent, useCallback, useEffect, useId, useState } from 'react';
+import React, { FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BedDouble,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   PlayCircle,
+  Plus,
+  RefreshCw,
+  Search,
   Send,
   User,
   Wrench,
   X,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 
 type PriorityLevel = 'low' | 'normal' | 'high' | 'urgent';
 type MaintenanceStatus = 'open' | 'assigned' | 'in_progress' | 'resolved' | 'closed';
@@ -54,6 +61,30 @@ interface RoomOption {
 interface StaffOption {
   id: string;
   full_name: string | null;
+  roleName?: string | null;
+  departmentName?: string | null;
+}
+
+const PRIORITY_ORDER: Record<PriorityLevel, number> = {
+  urgent: 4,
+  high: 3,
+  normal: 2,
+  low: 1,
+};
+
+function formatDurationMinutes(startIso: string, endMs: number): string {
+  const startMs = new Date(startIso).getTime();
+  if (!Number.isFinite(startMs)) return '0m';
+  const mins = Math.max(0, Math.round((endMs - startMs) / 60000));
+  if (mins >= 1440) {
+    const days = Math.floor(mins / 1440);
+    const hrs = Math.floor((mins % 1440) / 60);
+    return `${days}d ${hrs}h`;
+  }
+  if (mins >= 60) {
+    return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  }
+  return `${mins}m`;
 }
 
 function pickJoinedField(
@@ -108,7 +139,22 @@ async function fetchMaintenancePayload(): Promise<{
   let nextItems: MaintenanceItem[] = [];
   let loadError: string | null = null;
 
-  const { data: requestData, error } = await supabase
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData.session?.access_token;
+
+  const rosterPromise = token
+    ? fetch('/api/staff/roster', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          return (await res.json()) as { staff?: StaffOption[] };
+        })
+        .catch(() => null)
+    : Promise.resolve(null);
+
+  const requestQueryPromise = supabase
     .from('maintenance_requests')
     .select(
       `
@@ -128,6 +174,12 @@ async function fetchMaintenancePayload(): Promise<{
     )
     .order('created_at', { ascending: false });
 
+  const [{ data: requestData, error }, { data: roomData }, rosterJson] = await Promise.all([
+    requestQueryPromise,
+    supabase.from('rooms').select('id, name').eq('is_active', true).order('name'),
+    rosterPromise,
+  ]);
+
   if (error) {
     const { data: fallback, error: fallbackErr } = await supabase
       .from('maintenance_requests')
@@ -143,15 +195,19 @@ async function fetchMaintenancePayload(): Promise<{
     nextItems = ((requestData ?? []) as RawMaintenanceRow[]).map(mapMaintenanceRow);
   }
 
-  const [{ data: roomData }, { data: staffData }] = await Promise.all([
-    supabase.from('rooms').select('id, name').eq('is_active', true).order('name'),
-    supabase.from('users').select('id, full_name').order('full_name'),
-  ]);
+  let staff = rosterJson?.staff ?? [];
+  if (staff.length === 0) {
+    const { data: fallbackStaff } = await supabase
+      .from('users')
+      .select('id, full_name')
+      .order('full_name');
+    staff = (fallbackStaff ?? []) as StaffOption[];
+  }
 
   return {
     items: nextItems,
     rooms: (roomData ?? []) as RoomOption[],
-    staff: (staffData ?? []) as StaffOption[],
+    staff,
     error: loadError,
   };
 }
@@ -162,8 +218,20 @@ export default function MaintenancePage() {
   const [staffList, setStaffList] = useState<StaffOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'in_progress' | 'resolved'>('all');
+  const [priorityFilter, setPriorityFilter] = useState<'all' | 'urgent_high' | PriorityLevel>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [actionError, setActionError] = useState('');
+  const [feedbackMsg, setFeedbackMsg] = useState('');
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [showReportForm, setShowReportForm] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    item: MaintenanceItem;
+    nextStatus: MaintenanceStatus;
+    title: string;
+    description: string;
+    confirmLabel: string;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Form states
   const [title, setTitle] = useState('');
@@ -177,6 +245,9 @@ export default function MaintenancePage() {
   const roomFieldId = useId();
   const priorityFieldId = useId();
   const descriptionFieldId = useId();
+  const searchInputId = useId();
+  const priorityFilterId = useId();
+  const issueTitleRef = useRef<HTMLInputElement>(null);
 
   const refreshData = useCallback(async () => {
     try {
@@ -184,6 +255,7 @@ export default function MaintenancePage() {
       setItems(payload.items);
       setRooms(payload.rooms);
       setStaffList(payload.staff);
+      setNowMs(Date.now());
       if (payload.error) {
         setActionError(`Unable to refresh requests: ${payload.error}`);
       }
@@ -204,6 +276,7 @@ export default function MaintenancePage() {
         setItems(payload.items);
         setRooms(payload.rooms);
         setStaffList(payload.staff);
+        setNowMs(Date.now());
         if (payload.error) {
           setActionError(`Unable to load requests: ${payload.error}`);
         }
@@ -214,6 +287,10 @@ export default function MaintenancePage() {
         if (active) setLoading(false);
       }
     })();
+
+    const ageTicker = setInterval(() => {
+      setNowMs(Date.now());
+    }, 60000);
 
     const channel = supabase
       .channel('maintenance_realtime')
@@ -228,6 +305,7 @@ export default function MaintenancePage() {
 
     return () => {
       active = false;
+      clearInterval(ageTicker);
       supabase.removeChannel(channel);
     };
   }, [refreshData]);
@@ -238,6 +316,7 @@ export default function MaintenancePage() {
 
     setSubmitting(true);
     setErrorMsg('');
+    setFeedbackMsg('');
 
     try {
       const { data: authData } = await supabase.auth.getUser();
@@ -255,10 +334,13 @@ export default function MaintenancePage() {
       if (error) {
         setErrorMsg(error.message);
       } else {
+        const createdTitle = title.trim();
         setTitle('');
         setDescription('');
         setRoomId('');
         setPriority('normal');
+        setShowReportForm(false);
+        setFeedbackMsg(`Dispatched maintenance issue: "${createdTitle}".`);
         await refreshData();
       }
     } catch (err: unknown) {
@@ -270,6 +352,7 @@ export default function MaintenancePage() {
 
   async function updateStatus(id: string, status: MaintenanceStatus) {
     setActionError('');
+    setFeedbackMsg('');
     setBusyItemId(id);
 
     const resolvedAt =
@@ -287,11 +370,13 @@ export default function MaintenancePage() {
       return;
     }
 
+    setFeedbackMsg(`Issue updated to ${status.replace(/_/g, ' ')}.`);
     await refreshData();
   }
 
   async function updateAssignee(id: string, assignedTo: string) {
     setActionError('');
+    setFeedbackMsg('');
     setBusyItemId(id);
 
     const updatePayload: { assigned_to: string | null; status?: MaintenanceStatus } = {
@@ -317,16 +402,91 @@ export default function MaintenancePage() {
       return;
     }
 
+    const techName = staffList.find((s) => s.id === assignedTo)?.full_name;
+    setFeedbackMsg(assignedTo ? `Assigned to ${techName || 'technician'}.` : 'Technician unassigned.');
     await refreshData();
   }
 
-  const filteredItems = items.filter((item) => {
-    if (statusFilter === 'all') return true;
-    if (statusFilter === 'open') return item.status === 'open' || item.status === 'assigned';
-    if (statusFilter === 'in_progress') return item.status === 'in_progress';
-    if (statusFilter === 'resolved') return item.status === 'resolved' || item.status === 'closed';
-    return true;
-  });
+  async function updatePriority(id: string, nextPriority: PriorityLevel) {
+    setActionError('');
+    setFeedbackMsg('');
+    setBusyItemId(id);
+
+    const { error } = await supabase
+      .from('maintenance_requests')
+      .update({ priority: nextPriority })
+      .eq('id', id);
+
+    setBusyItemId(null);
+
+    if (error) {
+      setActionError(`Could not change priority: ${error.message}`);
+      return;
+    }
+
+    setFeedbackMsg(`Ticket priority updated to ${nextPriority}.`);
+    await refreshData();
+  }
+
+  const roomMap = useMemo(() => new Map(rooms.map((r) => [r.id, r.name])), [rooms]);
+  const staffMap = useMemo(
+    () => new Map(staffList.map((s) => [s.id, s.full_name || 'Staff Member'])),
+    [staffList]
+  );
+
+  const metrics = useMemo(
+    () => ({
+      open: items.filter((i) => i.status === 'open' || i.status === 'assigned').length,
+      urgentActive: items.filter(
+        (i) =>
+          i.status !== 'resolved' &&
+          i.status !== 'closed' &&
+          (i.priority === 'urgent' || i.priority === 'high')
+      ).length,
+      inProgress: items.filter((i) => i.status === 'in_progress').length,
+      resolved: items.filter((i) => i.status === 'resolved' || i.status === 'closed').length,
+    }),
+    [items]
+  );
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return items
+      .filter((item) => {
+        if (statusFilter === 'open' && item.status !== 'open' && item.status !== 'assigned') {
+          return false;
+        }
+        if (statusFilter === 'in_progress' && item.status !== 'in_progress') {
+          return false;
+        }
+        if (statusFilter === 'resolved' && item.status !== 'resolved' && item.status !== 'closed') {
+          return false;
+        }
+        if (priorityFilter === 'urgent_high') {
+          if (item.priority !== 'urgent' && item.priority !== 'high') return false;
+        } else if (priorityFilter !== 'all' && item.priority !== priorityFilter) {
+          return false;
+        }
+        if (!q) return true;
+        const resolvedRoom =
+          item.roomName || (item.room_id ? roomMap.get(item.room_id) : null) || 'General Grounds';
+        const resolvedStaff =
+          item.assignedStaffName ||
+          (item.assigned_to ? staffMap.get(item.assigned_to) || '' : '');
+        return [item.title, item.description || '', resolvedRoom, resolvedStaff]
+          .some((field) => field.toLowerCase().includes(q));
+      })
+      .sort((a, b) => {
+        if (statusFilter !== 'resolved') {
+          const aClosed = a.status === 'resolved' || a.status === 'closed';
+          const bClosed = b.status === 'resolved' || b.status === 'closed';
+          if (aClosed !== bClosed) return aClosed ? 1 : -1;
+          const pDiff = PRIORITY_ORDER[b.priority] - PRIORITY_ORDER[a.priority];
+          if (pDiff !== 0) return pDiff;
+        }
+        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      });
+  }, [items, statusFilter, priorityFilter, searchQuery, roomMap, staffMap]);
 
   const getPriorityStyle = (p: PriorityLevel) => {
     switch (p) {
@@ -358,21 +518,75 @@ export default function MaintenancePage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center gap-4">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-tr from-[#163D32] to-[#0F2D24] text-[#C5A46D] border border-[#C5A46D]/25 shadow-sm">
-          <Wrench className="h-6 w-6" aria-hidden="true" />
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="flex items-center gap-4">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-tr from-[#163D32] to-[#0F2D24] text-[#C5A46D] border border-[#C5A46D]/25 shadow-sm">
+            <Wrench className="h-6 w-6" aria-hidden="true" />
+          </div>
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-[.22em] text-[#7A5A27]">
+              Facilities &amp; Engineering
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#163D32] tracking-tight">
+              Maintenance
+            </h1>
+          </div>
         </div>
-        <div>
-          <p className="text-[11px] font-bold uppercase tracking-[.22em] text-[#7A5A27]">
-            Facilities &amp; Engineering
-          </p>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#163D32] tracking-tight">
-            Maintenance
-          </h1>
+
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => void refreshData()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#D5CCB9] bg-white px-3.5 py-2.5 text-xs font-bold text-[#163D32] hover:bg-[#F5F0E6] transition-colors"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-[#7A5A27] ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            Refresh
+          </button>
+          <button
+            type="button"
+            aria-expanded={showReportForm}
+            onClick={() => {
+              const next = !showReportForm;
+              setShowReportForm(next);
+              if (next) {
+                window.setTimeout(() => issueTitleRef.current?.focus(), 20);
+              }
+            }}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#163D32] hover:bg-[#0F2D24] border border-[#C5A46D]/30 px-4 py-2.5 text-xs font-bold text-[#F5F0E6] shadow-sm transition-colors"
+          >
+            {showReportForm ? (
+              <ChevronUp className="h-4 w-4 text-[#C5A46D]" aria-hidden="true" />
+            ) : (
+              <Plus className="h-4 w-4 text-[#C5A46D]" aria-hidden="true" />
+            )}
+            <span>{showReportForm ? 'Hide Form' : 'Report Issue'}</span>
+            {!showReportForm && <ChevronDown className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />}
+          </button>
         </div>
       </div>
 
-      {/* Report Issue Form */}
+      {/* KPI Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="rounded-2xl border border-[#E6DFD1] bg-white p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#52645D]">Open &amp; Assigned</p>
+          <p className="mt-1 font-display text-2xl font-bold text-[#163D32]">{metrics.open}</p>
+        </div>
+        <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-rose-900">Urgent &amp; High Active</p>
+          <p className="mt-1 font-display text-2xl font-bold text-rose-900">{metrics.urgentActive}</p>
+        </div>
+        <div className="rounded-2xl border border-sky-200 bg-sky-50/60 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-sky-900">In Progress</p>
+          <p className="mt-1 font-display text-2xl font-bold text-sky-900">{metrics.inProgress}</p>
+        </div>
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">Resolved</p>
+          <p className="mt-1 font-display text-2xl font-bold text-emerald-900">{metrics.resolved}</p>
+        </div>
+      </div>
+
+      {/* Collapsible Report Issue Form */}
+      {showReportForm && (
       <div className="rounded-3xl border border-[#E6DFD1] bg-white p-5 sm:p-6 shadow-xs">
         <h2 className="font-display text-base font-semibold text-[#163D32] mb-3.5 flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 text-[#7A5A27]" aria-hidden="true" />
@@ -397,6 +611,7 @@ export default function MaintenancePage() {
               Issue Title *
             </label>
             <input
+              ref={issueTitleRef}
               id={issueTitleId}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
@@ -476,6 +691,27 @@ export default function MaintenancePage() {
           </div>
         </form>
       </div>
+      )}
+
+      {feedbackMsg && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-semibold text-emerald-900"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+            {feedbackMsg}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFeedbackMsg('')}
+            aria-label="Dismiss notification"
+            className="rounded-lg p-1 text-emerald-800 hover:bg-emerald-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {actionError && (
         <div
@@ -497,52 +733,105 @@ export default function MaintenancePage() {
         </div>
       )}
 
-      {/* Filter Tabs */}
-      <div className="flex items-center gap-2 border-b border-[#E6DFD1] pb-3 overflow-x-auto no-scrollbar text-xs">
-        <button
-          type="button"
-          onClick={() => setStatusFilter('all')}
-          className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
-            statusFilter === 'all'
-              ? 'bg-[#163D32] text-[#F5F0E6] border border-[#C5A46D]/30 shadow-xs'
-              : 'text-[#52645D] hover:bg-[#EDE6D8]'
-          }`}
-        >
-          All Requests ({items.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setStatusFilter('open')}
-          className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
-            statusFilter === 'open'
-              ? 'bg-amber-700 text-white shadow-xs'
-              : 'text-[#52645D] hover:bg-[#EDE6D8]'
-          }`}
-        >
-          Open / Dispatched ({items.filter((i) => i.status === 'open' || i.status === 'assigned').length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setStatusFilter('in_progress')}
-          className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
-            statusFilter === 'in_progress'
-              ? 'bg-sky-700 text-white shadow-xs'
-              : 'text-[#52645D] hover:bg-[#EDE6D8]'
-          }`}
-        >
-          In Progress ({items.filter((i) => i.status === 'in_progress').length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setStatusFilter('resolved')}
-          className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
-            statusFilter === 'resolved'
-              ? 'bg-emerald-700 text-white shadow-xs'
-              : 'text-[#52645D] hover:bg-[#EDE6D8]'
-          }`}
-        >
-          Resolved ({items.filter((i) => i.status === 'resolved' || i.status === 'closed').length})
-        </button>
+      {/* Search, Priority & Filter Tabs */}
+      <div className="space-y-3 border-b border-[#E6DFD1] pb-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <label htmlFor={searchInputId} className="sr-only">
+              Search maintenance requests by issue, room, description, or technician
+            </label>
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#7A5A27]"
+              aria-hidden="true"
+            />
+            <input
+              id={searchInputId}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search issue, room, technician, or notes..."
+              className="w-full rounded-xl border border-[#D5CCB9] bg-white py-2 pl-9 pr-8 text-xs font-medium text-[#163D32] focus:border-[#163D32] focus:outline-none focus:ring-2 focus:ring-[#C5A46D]/30"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear maintenance search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#52645D] hover:text-[#163D32]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor={priorityFilterId} className="text-xs font-bold text-[#52645D] whitespace-nowrap">
+              Priority:
+            </label>
+            <select
+              id={priorityFilterId}
+              value={priorityFilter}
+              onChange={(e) =>
+                setPriorityFilter(e.target.value as 'all' | 'urgent_high' | PriorityLevel)
+              }
+              className="rounded-xl border border-[#D5CCB9] bg-white px-3 py-2 text-xs font-bold text-[#163D32] focus:border-[#163D32] focus:outline-none"
+            >
+              <option value="all">All Priorities</option>
+              <option value="urgent_high">Urgent &amp; High</option>
+              <option value="urgent">Urgent Only</option>
+              <option value="high">High</option>
+              <option value="normal">Normal</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar text-xs">
+          <button
+            type="button"
+            onClick={() => setStatusFilter('all')}
+            className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
+              statusFilter === 'all'
+                ? 'bg-[#163D32] text-[#F5F0E6] border border-[#C5A46D]/30 shadow-xs'
+                : 'text-[#52645D] hover:bg-[#EDE6D8]'
+            }`}
+          >
+            All Requests ({items.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('open')}
+            className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
+              statusFilter === 'open'
+                ? 'bg-amber-700 text-white shadow-xs'
+                : 'text-[#52645D] hover:bg-[#EDE6D8]'
+            }`}
+          >
+            Open / Dispatched ({metrics.open})
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('in_progress')}
+            className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
+              statusFilter === 'in_progress'
+                ? 'bg-sky-700 text-white shadow-xs'
+                : 'text-[#52645D] hover:bg-[#EDE6D8]'
+            }`}
+          >
+            In Progress ({metrics.inProgress})
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('resolved')}
+            className={`px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-colors ${
+              statusFilter === 'resolved'
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'text-[#52645D] hover:bg-[#EDE6D8]'
+            }`}
+          >
+            Resolved ({metrics.resolved})
+          </button>
+        </div>
       </div>
 
       {/* Requests Grid */}
@@ -563,27 +852,47 @@ export default function MaintenancePage() {
           {filteredItems.map((item) => {
             const roomName =
               item.roomName ||
-              (item.room_id ? rooms.find((r) => r.id === item.room_id)?.name : null) ||
+              (item.room_id ? roomMap.get(item.room_id) : null) ||
               'General Grounds';
+            const isClosed = item.status === 'resolved' || item.status === 'closed';
+            const durationText = isClosed
+              ? `Fixed in ${formatDurationMinutes(
+                  item.created_at,
+                  item.resolved_at ? new Date(item.resolved_at).getTime() : nowMs
+                )}`
+              : `Open ${formatDurationMinutes(item.created_at, nowMs)}`;
             const isBusy = busyItemId === item.id;
 
             return (
               <article
                 key={item.id}
-                className="rounded-2xl border border-[#E6DFD1] bg-white p-5 shadow-xs hover:shadow-md transition-shadow flex flex-col justify-between"
+                className={`rounded-2xl border bg-white p-5 shadow-xs hover:shadow-md transition-shadow flex flex-col justify-between ${
+                  !isClosed && item.priority === 'urgent'
+                    ? 'border-red-300 ring-1 ring-red-100'
+                    : 'border-[#E6DFD1]'
+                }`}
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <h2 className="font-bold text-[#163D32] text-base leading-snug">
                       {item.title}
                     </h2>
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 ${getPriorityStyle(
+                    <select
+                      aria-label={`Priority for ${item.title}`}
+                      value={item.priority}
+                      disabled={isBusy || isClosed}
+                      onChange={(e) =>
+                        void updatePriority(item.id, e.target.value as PriorityLevel)
+                      }
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 focus:outline-none disabled:opacity-75 ${getPriorityStyle(
                         item.priority
                       )}`}
                     >
-                      {item.priority}
-                    </span>
+                      <option value="low">low</option>
+                      <option value="normal">normal</option>
+                      <option value="high">high</option>
+                      <option value="urgent">urgent</option>
+                    </select>
                   </div>
 
                   <div className="mt-2.5 flex items-center justify-between text-xs">
@@ -610,7 +919,7 @@ export default function MaintenancePage() {
                     <select
                       aria-label={`Assign technician for ${item.title}`}
                       value={item.assigned_to || ''}
-                      disabled={isBusy}
+                      disabled={isBusy || isClosed}
                       onChange={(e) => updateAssignee(item.id, e.target.value)}
                       className="w-full rounded-lg border border-[#D5CCB9] bg-[#F5F0E6]/50 px-2.5 py-1.5 text-xs font-medium text-[#163D32] focus:bg-white focus:border-[#163D32] focus:outline-none focus:ring-2 focus:ring-[#C5A46D]/30 disabled:opacity-60"
                     >
@@ -618,6 +927,7 @@ export default function MaintenancePage() {
                       {staffList.map((st) => (
                         <option key={st.id} value={st.id}>
                           {st.full_name || 'Staff Member'}
+                          {st.departmentName ? ` (${st.departmentName})` : ''}
                         </option>
                       ))}
                     </select>
@@ -626,43 +936,55 @@ export default function MaintenancePage() {
 
                 {/* Workflow Transitions */}
                 <div className="mt-5 pt-3 border-t border-[#E6DFD1] flex items-center justify-between gap-2">
-                  <div className="text-[11px] text-[#52645D] font-medium">
-                    {new Date(item.created_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#52645D] font-medium">
+                    <Clock className="h-3 w-3 text-[#7A5A27]" aria-hidden="true" />
+                    <span>{durationText}</span>
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    {item.status !== 'in_progress' &&
-                      item.status !== 'resolved' &&
-                      item.status !== 'closed' && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => updateStatus(item.id, 'in_progress')}
-                          className="inline-flex items-center gap-1 rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 text-[11px] font-bold text-sky-900 hover:bg-sky-100 transition-colors disabled:opacity-50"
-                        >
-                          <PlayCircle className="h-3.5 w-3.5" aria-hidden="true" /> In Progress
-                        </button>
-                      )}
-
-                    {item.status !== 'resolved' && item.status !== 'closed' && (
+                    {item.status !== 'in_progress' && !isClosed && (
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => updateStatus(item.id, 'resolved')}
+                        onClick={() => updateStatus(item.id, 'in_progress')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 text-[11px] font-bold text-sky-900 hover:bg-sky-100 transition-colors disabled:opacity-50"
+                      >
+                        <PlayCircle className="h-3.5 w-3.5" aria-hidden="true" /> In Progress
+                      </button>
+                    )}
+
+                    {!isClosed && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          setPendingConfirm({
+                            item,
+                            nextStatus: 'resolved',
+                            title: 'Mark Maintenance Issue Resolved?',
+                            description: `Confirm that "${item.title}" (${roomName}) has been repaired and verified?`,
+                            confirmLabel: 'Mark Resolved',
+                          })
+                        }
                         className="inline-flex items-center gap-1 rounded-lg bg-[#163D32] hover:bg-[#0F2D24] px-3 py-1.5 text-[11px] font-bold text-[#F5F0E6] shadow-xs transition-colors disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5 text-[#C5A46D]" aria-hidden="true" /> Resolve
                       </button>
                     )}
 
-                    {(item.status === 'resolved' || item.status === 'closed') && (
+                    {isClosed && (
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => updateStatus(item.id, 'open')}
+                        onClick={() =>
+                          setPendingConfirm({
+                            item,
+                            nextStatus: 'open',
+                            title: 'Reopen Maintenance Issue?',
+                            description: `Reopen "${item.title}" (${roomName}) back into the active open dispatch queue?`,
+                            confirmLabel: 'Reopen Issue',
+                          })
+                        }
                         className="inline-flex items-center gap-1 rounded-lg bg-[#F5F0E6] border border-[#E6DFD1] px-2.5 py-1.5 text-[11px] font-bold text-[#163D32] hover:bg-[#EDE6D8] transition-colors disabled:opacity-50"
                       >
                         Reopen Issue
@@ -675,6 +997,25 @@ export default function MaintenancePage() {
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description || ''}
+        confirmLabel={pendingConfirm?.confirmLabel || 'Confirm'}
+        tone="primary"
+        busy={Boolean(pendingConfirm && busyItemId === pendingConfirm.item.id)}
+        onCancel={() => {
+          if (!busyItemId) setPendingConfirm(null);
+        }}
+        onConfirm={() => {
+          const target = pendingConfirm;
+          setPendingConfirm(null);
+          if (target) {
+            void updateStatus(target.item.id, target.nextStatus);
+          }
+        }}
+      />
     </div>
   );
 }
