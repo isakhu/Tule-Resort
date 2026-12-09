@@ -3,10 +3,20 @@
 import Image from 'next/image';
 import Link from 'next/link';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ImagePlus, Pencil, Save, Star, Trash2, X } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, ImagePlus, Pencil, Save, Search, Star, Trash2, X } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { isOptimizableImageSrc, isRenderableImageSrc } from '@/lib/imageSrc';
+import { removeCmsMediaFiles, uploadCmsImage, validateCmsImageFile } from '@/lib/cmsMedia';
+
+const GALLERY_CATEGORY_PRESETS = [
+  'Resort',
+  'Rooms & Suites',
+  'Dining',
+  'Tule Aqua & Pool',
+  'Spa & Wellness',
+  'Events & Grounds',
+];
 
 type GalleryItem = {
   id: string;
@@ -53,17 +63,22 @@ export default function GalleryManagerPage() {
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<GalleryItem | null>(null);
   const [feedback, setFeedback] = useState<FeedbackState>(null);
   const [query, setQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('All');
+  const [visibilityFilter, setVisibilityFilter] = useState<'all' | 'published' | 'featured' | 'hidden'>('all');
 
   const previewObjectUrlRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const imageInputId = useId();
+  const imageUrlInputId = useId();
   const titleInputId = useId();
   const categoryInputId = useId();
+  const categoryDatalistId = useId();
   const orderInputId = useId();
   const captionInputId = useId();
   const searchInputId = useId();
@@ -109,12 +124,26 @@ export default function GalleryManagerPage() {
     };
   }, []);
 
+  const availableCategories = useMemo(() => {
+    const present = Array.from(
+      new Set(items.map((item) => item.category?.trim() || 'Resort'))
+    ).sort();
+    return ['All', ...present];
+  }, [items]);
+
   const filtered = useMemo(() => {
-    const q = query.toLowerCase();
-    return items.filter((item) =>
-      `${item.title} ${item.caption ?? ''} ${item.category}`.toLowerCase().includes(q)
-    );
-  }, [items, query]);
+    const q = query.trim().toLowerCase();
+    return items.filter((item) => {
+      if (categoryFilter !== 'All' && (item.category?.trim() || 'Resort') !== categoryFilter) {
+        return false;
+      }
+      if (visibilityFilter === 'published' && !item.is_active) return false;
+      if (visibilityFilter === 'featured' && !item.is_featured) return false;
+      if (visibilityFilter === 'hidden' && item.is_active) return false;
+      if (!q) return true;
+      return `${item.title} ${item.caption ?? ''} ${item.category}`.toLowerCase().includes(q);
+    });
+  }, [items, query, categoryFilter, visibilityFilter]);
 
   function reset() {
     revokePreviewUrl();
@@ -150,37 +179,28 @@ export default function GalleryManagerPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  async function uploadImage(file: File) {
-    const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
-    const path = `gallery/${crypto.randomUUID()}.${ext}`;
-    const { error } = await supabase.storage.from('resort-media').upload(path, file, {
-      upsert: false,
-      contentType: file.type,
-      cacheControl: '31536000',
-    });
-    if (error) throw error;
-    const { data } = supabase.storage.from('resort-media').getPublicUrl(path);
-    return { url: data.publicUrl, path };
-  }
-
   async function save(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
     setFeedback(null);
     try {
       if (!form.title.trim()) throw new Error('Title is required.');
-      let imageUrl = form.imageUrl.trim();
-      let storagePath: string | null = editingId
-        ? items.find((item) => item.id === editingId)?.storage_path ?? null
-        : null;
+      const previousItem = editingId ? items.find((item) => item.id === editingId) : undefined;
+      const previousImageUrl = previousItem?.image_url ?? '';
+      const previousStoragePath = previousItem?.storage_path ?? null;
+
+      let imageUrl = form.imageUrl.trim().startsWith('blob:')
+        ? previousImageUrl
+        : form.imageUrl.trim();
+      let storagePath: string | null = previousStoragePath;
 
       if (imageFile) {
-        const uploaded = await uploadImage(imageFile);
+        const uploaded = await uploadCmsImage('gallery', imageFile, '31536000');
         imageUrl = uploaded.url;
         storagePath = uploaded.path;
       }
 
-      if (!imageUrl) throw new Error('Choose an image.');
+      if (!imageUrl) throw new Error('Choose an image or paste an image URL.');
 
       const payload = {
         title: form.title.trim(),
@@ -198,6 +218,11 @@ export default function GalleryManagerPage() {
         : await supabase.from('gallery').insert(payload).select().single();
 
       if (result.error) throw result.error;
+
+      if (previousStoragePath && previousImageUrl !== imageUrl) {
+        await removeCmsMediaFiles([previousStoragePath]);
+      }
+
       const savedText = editingId ? 'Gallery item updated.' : 'Gallery item published.';
       reset();
       setFeedback({ type: 'success', text: savedText });
@@ -212,6 +237,33 @@ export default function GalleryManagerPage() {
     }
   }
 
+  async function toggleGalleryField(item: GalleryItem, field: 'is_active' | 'is_featured') {
+    setBusyId(item.id);
+    setFeedback(null);
+    const nextValue = !item[field];
+    const { error } = await supabase
+      .from('gallery')
+      .update({ [field]: nextValue })
+      .eq('id', item.id);
+    setBusyId(null);
+
+    if (error) {
+      setFeedback({ type: 'error', text: error.message });
+      return;
+    }
+
+    const label =
+      field === 'is_active'
+        ? nextValue
+          ? 'published to gallery'
+          : 'hidden from guests'
+        : nextValue
+        ? 'marked as Featured'
+        : 'removed from Featured';
+    setFeedback({ type: 'success', text: `"${item.title}" ${label}.` });
+    await loadItems();
+  }
+
   async function confirmRemove() {
     if (!pendingDeleteItem) return;
     setDeleting(true);
@@ -223,9 +275,7 @@ export default function GalleryManagerPage() {
       setFeedback({ type: 'error', text: error.message });
       return;
     }
-    if (target.storage_path) {
-      await supabase.storage.from('resort-media').remove([target.storage_path]);
-    }
+    await removeCmsMediaFiles([target.storage_path || target.image_url]);
     setDeleting(false);
     setPendingDeleteItem(null);
     if (editingId === target.id) {
@@ -303,6 +353,14 @@ export default function GalleryManagerPage() {
                   accept="image/*"
                   onChange={(event) => {
                     const file = event.target.files?.[0] ?? null;
+                    if (file) {
+                      const validationError = validateCmsImageFile(file);
+                      if (validationError) {
+                        setFeedback({ type: 'error', text: validationError });
+                        event.target.value = '';
+                        return;
+                      }
+                    }
                     revokePreviewUrl();
                     setImageFile(file);
                     if (file) {
@@ -312,6 +370,22 @@ export default function GalleryManagerPage() {
                     }
                   }}
                   className="block w-full rounded-2xl border border-dashed border-[#163D32]/20 bg-[#F5F0E6]/60 p-4 text-xs text-[#52645D] file:mr-4 file:rounded-full file:border-0 file:bg-[#163D32] file:px-4 file:py-2 file:text-xs file:font-bold file:text-white hover:file:bg-[#0F2D24]"
+                />
+                <label htmlFor={imageUrlInputId} className="sr-only">
+                  Or paste an existing image URL
+                </label>
+                <input
+                  id={imageUrlInputId}
+                  type="url"
+                  value={form.imageUrl.startsWith('blob:') ? '' : form.imageUrl}
+                  onChange={(e) => {
+                    revokePreviewUrl();
+                    setImageFile(null);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                    setForm((current) => ({ ...current, imageUrl: e.target.value }));
+                  }}
+                  placeholder="Or paste an https:// or /images/... image URL"
+                  className="w-full rounded-xl border border-[#163D32]/15 bg-[#F5F0E6]/35 px-3.5 py-2 text-xs text-[#1A1A1A] outline-none transition focus:border-[#C5A46D] focus:bg-white focus:ring-2 focus:ring-[#C5A46D]/20"
                 />
               </div>
 
@@ -335,11 +409,17 @@ export default function GalleryManagerPage() {
                 </label>
                 <input
                   id={categoryInputId}
+                  list={categoryDatalistId}
                   value={form.category}
                   onChange={(e) => setForm({ ...form, category: e.target.value })}
                   className="w-full rounded-xl border border-[#163D32]/15 bg-white px-4 py-3 text-sm text-[#1A1A1A] outline-none transition focus:border-[#C5A46D] focus:ring-2 focus:ring-[#C5A46D]/20"
                   placeholder="Resort"
                 />
+                <datalist id={categoryDatalistId}>
+                  {GALLERY_CATEGORY_PRESETS.map((preset) => (
+                    <option key={preset} value={preset} />
+                  ))}
+                </datalist>
               </div>
 
               <div className="space-y-2">
@@ -456,19 +536,79 @@ export default function GalleryManagerPage() {
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#7A5A27]">Published Gallery</p>
-              <h2 className="mt-1 font-display text-2xl font-semibold text-[#163D32]">Gallery Images</h2>
+              <h2 className="mt-1 font-display text-2xl font-semibold text-[#163D32]">
+                Gallery Images ({filtered.length}
+                {filtered.length !== items.length ? ` of ${items.length}` : ''})
+              </h2>
             </div>
-            <div className="w-full max-w-sm">
+            <div className="relative w-full max-w-sm">
               <label htmlFor={searchInputId} className="sr-only">
                 Search gallery images
               </label>
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#7A5A27]"
+                aria-hidden="true"
+              />
               <input
                 id={searchInputId}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                className="w-full rounded-xl border border-[#163D32]/15 bg-[#F5F0E6]/40 px-4 py-3 text-sm text-[#1A1A1A] outline-none transition focus:border-[#C5A46D] focus:bg-white focus:ring-2 focus:ring-[#C5A46D]/20"
+                className="w-full rounded-xl border border-[#163D32]/15 bg-[#F5F0E6]/40 pl-9 pr-8 py-2.5 text-sm text-[#1A1A1A] outline-none transition focus:border-[#C5A46D] focus:bg-white focus:ring-2 focus:ring-[#C5A46D]/20"
                 placeholder="Search gallery…"
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear gallery search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#52645D] hover:text-[#163D32]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#E6DFD1] pb-4">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+              {availableCategories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                    categoryFilter === cat
+                      ? 'bg-[#163D32] text-[#F5F0E6]'
+                      : 'bg-[#F5F0E6]/70 text-[#52645D] hover:bg-[#EDE6D8]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1 rounded-xl border border-[#E6DFD1] bg-[#F5F0E6]/40 p-1 text-xs font-bold">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'published', label: 'Published' },
+                  { id: 'featured', label: 'Featured' },
+                  { id: 'hidden', label: 'Hidden' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setVisibilityFilter(tab.id)}
+                  className={`rounded-lg px-2.5 py-1 transition-colors ${
+                    visibilityFilter === tab.id
+                      ? 'bg-white text-[#163D32] shadow-xs'
+                      : 'text-[#52645D] hover:text-[#163D32]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -515,7 +655,37 @@ export default function GalleryManagerPage() {
                     {item.caption && (
                       <p className="mt-1 line-clamp-2 text-sm text-[#52645D]">{item.caption}</p>
                     )}
-                    <div className="mt-4 flex gap-2">
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busyId === item.id}
+                        onClick={() => void toggleGalleryField(item, 'is_active')}
+                        aria-label={item.is_active ? `Hide ${item.title}` : `Publish ${item.title}`}
+                        title={item.is_active ? 'Hide from public gallery' : 'Publish to gallery'}
+                        className="rounded-xl border border-[#E6DFD1] bg-white p-2 text-[#163D32] transition-colors hover:bg-[#163D32]/5 disabled:opacity-50"
+                      >
+                        {item.is_active ? (
+                          <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === item.id}
+                        onClick={() => void toggleGalleryField(item, 'is_featured')}
+                        aria-label={
+                          item.is_featured ? `Remove ${item.title} from featured` : `Feature ${item.title}`
+                        }
+                        title={item.is_featured ? 'Unmark Featured' : 'Mark as Featured'}
+                        className={`rounded-xl border p-2 transition-colors disabled:opacity-50 ${
+                          item.is_featured
+                            ? 'border-[#C5A46D] bg-[#FFFDF4] text-[#7A5A27]'
+                            : 'border-[#E6DFD1] bg-white text-[#52645D] hover:bg-[#163D32]/5'
+                        }`}
+                      >
+                        <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
                       <button
                         type="button"
                         onClick={() => edit(item)}

@@ -3,12 +3,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { ImagePlus, X } from 'lucide-react';
 import supabase from '@/lib/supabaseClient';
+import { removeCmsMediaFiles, uploadCmsImage, validateCmsImageFile } from '@/lib/cmsMedia';
 
 export type ResortService = {
   id?: string;
+  slug?: string | null;
   name: string;
   category: string;
   description: string;
+  short_description?: string | null;
   image_url: string;
   service_type: string;
   is_active: boolean;
@@ -17,22 +20,39 @@ export type ResortService = {
 };
 
 const emptyService: ResortService = {
+  slug: '',
   name: '',
   category: '',
   description: '',
+  short_description: '',
   image_url: '',
-  service_type: 'experience',
+  service_type: 'request',
   is_active: true,
   display_order: 0,
   features: [],
 };
 
+const SERVICE_TYPES = [
+  { value: 'request', label: 'Request / Concierge Booking' },
+  { value: 'bookable', label: 'Bookable Reservation' },
+  { value: 'orderable', label: 'Orderable Menu / Cart' },
+  { value: 'informational', label: 'Informational Showcase' },
+] as const;
+
+function makeServiceSlug(value: string) {
+  return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+}
+
 export default function ServiceEditor({
   initial,
+  supportsSlug = true,
+  supportsShortDesc = true,
   onSaved,
   onCancel,
 }: {
   initial?: Partial<ResortService>;
+  supportsSlug?: boolean;
+  supportsShortDesc?: boolean;
   onSaved?: () => void;
   onCancel?: () => void;
 }) {
@@ -55,6 +75,14 @@ export default function ServiceEditor({
     setForm((prev) => ({ ...prev, [key]: value }));
 
   function chooseImage(file: File | null) {
+    if (file) {
+      const validationError = validateCmsImageFile(file);
+      if (validationError) {
+        setError(validationError);
+        return;
+      }
+    }
+    setError('');
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
@@ -76,40 +104,45 @@ export default function ServiceEditor({
     set('image_url', '');
   }
 
-  async function uploadImage(file: File) {
-    const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
-    const path = `services/${crypto.randomUUID()}.${ext}`;
-    const { error: uploadError } = await supabase.storage.from('resort-media').upload(path, file, {
-      upsert: false,
-      contentType: file.type,
-      cacheControl: '3600',
-    });
-    if (uploadError) throw uploadError;
-    return supabase.storage.from('resort-media').getPublicUrl(path).data.publicUrl;
-  }
-
   async function save() {
     if (!form.name.trim()) return setError('Service name is required.');
     setSaving(true);
     setError('');
     try {
-      let imageUrl = form.image_url.startsWith('blob:') ? (initial?.image_url || '') : form.image_url;
-      if (imageFile) imageUrl = await uploadImage(imageFile);
+      const previousImage = initial?.image_url ?? '';
+      let imageUrl = form.image_url.startsWith('blob:') ? previousImage : form.image_url.trim();
+      if (imageFile) {
+        const uploaded = await uploadCmsImage('services', imageFile, '3600');
+        imageUrl = uploaded.url;
+      }
 
-      const payload = {
+      const payload: Record<string, unknown> = {
         name: form.name.trim(),
         category: form.category.trim(),
         description: form.description.trim(),
         image_url: imageUrl || null,
-        service_type: form.service_type.trim() || 'experience',
+        service_type: form.service_type.trim() || 'request',
         is_active: form.is_active,
         display_order: Number(form.display_order) || 0,
         features: featuresText.split(',').map((x) => x.trim()).filter(Boolean),
       };
+      if (supportsSlug) {
+        payload.slug = (form.slug || '').trim() || makeServiceSlug(form.name);
+      }
+      if (supportsShortDesc) {
+        payload.short_description =
+          (form.short_description || '').trim() || form.description.trim().slice(0, 160);
+      }
+
       const result = form.id
         ? await supabase.from('resort_services').update(payload).eq('id', form.id)
         : await supabase.from('resort_services').insert(payload);
       if (result.error) throw result.error;
+
+      if (previousImage && previousImage !== imageUrl) {
+        await removeCmsMediaFiles([previousImage]);
+      }
+
       onSaved?.();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not save service.');
@@ -131,8 +164,32 @@ export default function ServiceEditor({
         </label>
         <label className="space-y-1.5">
           <span className="field-label">Service type</span>
-          <input className="field-input" value={form.service_type} onChange={(e) => set('service_type', e.target.value)} />
+          <select
+            className="field-input"
+            value={form.service_type}
+            onChange={(e) => set('service_type', e.target.value)}
+          >
+            {SERVICE_TYPES.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+            {!SERVICE_TYPES.some((opt) => opt.value === form.service_type) && form.service_type && (
+              <option value={form.service_type}>{form.service_type}</option>
+            )}
+          </select>
         </label>
+        {supportsSlug && (
+          <label className="space-y-1.5">
+            <span className="field-label">URL Slug (optional)</span>
+            <input
+              className="field-input"
+              value={form.slug ?? ''}
+              onChange={(e) => set('slug', e.target.value)}
+              placeholder="Auto-generated from name"
+            />
+          </label>
+        )}
         <label className="space-y-1.5">
           <span className="field-label">Display order</span>
           <input
@@ -143,8 +200,19 @@ export default function ServiceEditor({
           />
         </label>
       </div>
+      {supportsShortDesc && (
+        <label className="block space-y-1.5">
+          <span className="field-label">Short summary (card teaser, optional)</span>
+          <input
+            className="field-input"
+            value={form.short_description ?? ''}
+            onChange={(e) => set('short_description', e.target.value)}
+            placeholder="Concise 1-line summary shown on guest service cards"
+          />
+        </label>
+      )}
       <label className="block space-y-1.5">
-        <span className="field-label">Description</span>
+        <span className="field-label">Full description</span>
         <textarea rows={4} className="field-input" value={form.description} onChange={(e) => set('description', e.target.value)} />
       </label>
       <div className="space-y-2">
@@ -172,7 +240,22 @@ export default function ServiceEditor({
           )}
           <input type="file" accept="image/*" className="sr-only" onChange={(e) => chooseImage(e.target.files?.[0] ?? null)} />
         </label>
-        <p className="text-xs text-[#52645D]">Upload an image from your computer. It will be stored in Supabase.</p>
+        <input
+          type="url"
+          aria-label="Or paste service image URL"
+          value={form.image_url.startsWith('blob:') ? '' : form.image_url}
+          onChange={(e) => {
+            if (objectUrlRef.current) {
+              URL.revokeObjectURL(objectUrlRef.current);
+              objectUrlRef.current = null;
+            }
+            setImageFile(null);
+            set('image_url', e.target.value);
+          }}
+          placeholder="Or paste an https:// or /images/... image URL"
+          className="field-input !text-xs"
+        />
+        <p className="text-xs text-[#52645D]">Upload an image from your computer (max 8 MB) or paste an existing URL.</p>
       </div>
       <label className="block space-y-1.5">
         <span className="field-label">Features (comma separated)</span>

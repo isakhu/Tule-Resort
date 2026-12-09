@@ -1,8 +1,11 @@
 'use client';
 
+import Image from 'next/image';
 import { useEffect, useRef, useState } from 'react';
-import { ImagePlus, X } from 'lucide-react';
+import { ImagePlus, Plus, Star, X } from 'lucide-react';
 import supabase from '@/lib/supabaseClient';
+import { removeCmsMediaFiles, uploadCmsImage, validateCmsImageFile } from '@/lib/cmsMedia';
+import { isOptimizableImageSrc, isRenderableImageSrc } from '@/lib/imageSrc';
 
 export type ManagerRoom = {
   id?: string;
@@ -43,6 +46,25 @@ function makeSlug(value: string) {
   return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
 }
 
+type ExtraPhotoEntry = {
+  id: string;
+  previewUrl: string;
+  file?: File;
+  persistedUrl?: string;
+};
+
+function buildInitialExtraPhotos(initial?: Partial<ManagerRoom>): ExtraPhotoEntry[] {
+  const primary = (initial?.image_url ?? '').trim();
+  const list = Array.isArray(initial?.images) ? initial.images : [];
+  return Array.from(new Set(list.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean)))
+    .filter((u) => u !== primary)
+    .map((url, idx) => ({
+      id: `init-${idx}-${url.slice(-8)}`,
+      previewUrl: url,
+      persistedUrl: url,
+    }));
+}
+
 export default function RoomEditor({
   initial,
   onSaved,
@@ -55,15 +77,23 @@ export default function RoomEditor({
   const [form, setForm] = useState<ManagerRoom>({ ...emptyRoom, ...initial });
   const [amenitiesText, setAmenitiesText] = useState((initial?.amenities ?? []).join(', '));
   const [imageFile, setImageFile] = useState<File | null>(null);
+  const [extraPhotos, setExtraPhotos] = useState<ExtraPhotoEntry[]>(() =>
+    buildInitialExtraPhotos(initial)
+  );
+  const [extraUrlDraft, setExtraUrlDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const objectUrlRef = useRef<string | null>(null);
+  const extraObjectUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    const trackedExtraUrls = extraObjectUrlsRef.current;
     return () => {
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
       }
+      trackedExtraUrls.forEach((url) => URL.revokeObjectURL(url));
+      trackedExtraUrls.clear();
     };
   }, []);
 
@@ -71,6 +101,14 @@ export default function RoomEditor({
     setForm((prev) => ({ ...prev, [key]: value }));
 
   function chooseImage(file: File | null) {
+    if (file) {
+      const validationError = validateCmsImageFile(file);
+      if (validationError) {
+        setError(validationError);
+        return;
+      }
+    }
+    setError('');
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
@@ -92,23 +130,122 @@ export default function RoomEditor({
     set('image_url', '');
   }
 
-  async function uploadImage(file: File) {
-    const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
-    const path = `rooms/${crypto.randomUUID()}.${ext}`;
-    const { error: uploadError } = await supabase.storage
-      .from('resort-media')
-      .upload(path, file, { upsert: false, contentType: file.type, cacheControl: '3600' });
-    if (uploadError) throw uploadError;
-    return supabase.storage.from('resort-media').getPublicUrl(path).data.publicUrl;
+  function addExtraFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    setError('');
+    const nextEntries: ExtraPhotoEntry[] = [];
+    for (const file of Array.from(files)) {
+      const validationError = validateCmsImageFile(file);
+      if (validationError) {
+        setError(validationError);
+        continue;
+      }
+      const url = URL.createObjectURL(file);
+      extraObjectUrlsRef.current.add(url);
+      nextEntries.push({
+        id: crypto.randomUUID(),
+        previewUrl: url,
+        file,
+      });
+    }
+    if (nextEntries.length > 0) {
+      setExtraPhotos((prev) => [...prev, ...nextEntries]);
+    }
+  }
+
+  function addExtraPhotoUrl() {
+    const clean = extraUrlDraft.trim();
+    if (!clean) return;
+    if (!isRenderableImageSrc(clean)) {
+      setError('Gallery photo URL must start with https:// or /.');
+      return;
+    }
+    setError('');
+    setExtraPhotos((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), previewUrl: clean, persistedUrl: clean },
+    ]);
+    setExtraUrlDraft('');
+  }
+
+  function removeExtraPhoto(entryId: string) {
+    setExtraPhotos((prev) => {
+      const target = prev.find((p) => p.id === entryId);
+      if (target && extraObjectUrlsRef.current.has(target.previewUrl)) {
+        URL.revokeObjectURL(target.previewUrl);
+        extraObjectUrlsRef.current.delete(target.previewUrl);
+      }
+      return prev.filter((p) => p.id !== entryId);
+    });
+  }
+
+  function promoteExtraToPrimary(entryId: string) {
+    const chosen = extraPhotos.find((p) => p.id === entryId);
+    if (!chosen) return;
+    const oldPrimaryUrl = form.image_url.trim();
+    const oldPrimaryFile = imageFile;
+
+    // Move chosen out of extra list
+    setExtraPhotos((prev) => {
+      const rest = prev.filter((p) => p.id !== entryId);
+      if (!oldPrimaryUrl) return rest;
+      if (oldPrimaryFile && objectUrlRef.current === oldPrimaryUrl) {
+        extraObjectUrlsRef.current.add(oldPrimaryUrl);
+      }
+      return [
+        {
+          id: crypto.randomUUID(),
+          previewUrl: oldPrimaryUrl,
+          file: oldPrimaryFile ?? undefined,
+          persistedUrl: oldPrimaryUrl.startsWith('blob:') ? undefined : oldPrimaryUrl,
+        },
+        ...rest,
+      ];
+    });
+
+    if (chosen.file) {
+      extraObjectUrlsRef.current.delete(chosen.previewUrl);
+      objectUrlRef.current = chosen.previewUrl;
+      setImageFile(chosen.file);
+    } else {
+      objectUrlRef.current = null;
+      setImageFile(null);
+    }
+    set('image_url', chosen.previewUrl);
   }
 
   async function save() {
     if (!form.name.trim()) return setError('Room name is required.');
+    const rate = Number(form.price_per_night);
+    if (!Number.isFinite(rate) || rate < 0) {
+      return setError('Price per night must be 0 or higher.');
+    }
+    const capacity = Math.max(1, Math.round(Number(form.capacity) || 1));
+    const maxOccupancy = Math.max(capacity, Math.round(Number(form.max_occupancy) || capacity));
+
     setSaving(true);
     setError('');
     try {
-      let imageUrl = form.image_url.startsWith('blob:') ? (initial?.image_url || '') : form.image_url;
-      if (imageFile) imageUrl = await uploadImage(imageFile);
+      let imageUrl = form.image_url.startsWith('blob:') ? (initial?.image_url || '') : form.image_url.trim();
+      if (imageFile) {
+        const uploaded = await uploadCmsImage('rooms', imageFile, '3600');
+        imageUrl = uploaded.url;
+      }
+
+      const resolvedExtras: string[] = [];
+      for (const entry of extraPhotos) {
+        if (entry.file) {
+          const uploaded = await uploadCmsImage('rooms', entry.file, '3600');
+          resolvedExtras.push(uploaded.url);
+        } else if (entry.persistedUrl) {
+          resolvedExtras.push(entry.persistedUrl);
+        }
+      }
+
+      const combinedImages = Array.from(
+        new Set([imageUrl, ...resolvedExtras].map((u) => u.trim()).filter(Boolean))
+      );
+
       const slug = form.slug.trim() || makeSlug(form.name);
       const amenities = amenitiesText.split(',').map((x) => x.trim()).filter(Boolean);
       const payload = {
@@ -118,12 +255,12 @@ export default function RoomEditor({
         category: form.category.trim() || 'Accommodation',
         description: form.description.trim(),
         short_description: form.description.trim().slice(0, 160),
-        price_per_night: Number(form.price_per_night) || 0,
-        base_price: Number(form.price_per_night) || 0,
-        capacity: Number(form.capacity) || 2,
-        max_occupancy: Number(form.max_occupancy) || Number(form.capacity) || 2,
+        price_per_night: rate,
+        base_price: rate,
+        capacity,
+        max_occupancy: maxOccupancy,
         image_url: imageUrl || null,
-        images: imageUrl ? [imageUrl] : [],
+        images: combinedImages,
         amenities,
         is_active: form.is_active,
         is_available: form.is_available,
@@ -133,7 +270,25 @@ export default function RoomEditor({
       const result = form.id
         ? await supabase.from('rooms').update(payload).eq('id', form.id)
         : await supabase.from('rooms').insert(payload);
-      if (result.error) throw result.error;
+      if (result.error) {
+        if (result.error.code === '23505') {
+          throw new Error(`A room with slug "${slug}" already exists. Choose a unique slug.`);
+        }
+        throw result.error;
+      }
+
+      const priorUrls = Array.from(
+        new Set(
+          [initial?.image_url, ...(Array.isArray(initial?.images) ? initial.images : [])].filter(
+            (u): u is string => typeof u === 'string' && u.trim().length > 0
+          )
+        )
+      );
+      const removedUrls = priorUrls.filter((u) => !combinedImages.includes(u));
+      if (removedUrls.length > 0) {
+        await removeCmsMediaFiles(removedUrls);
+      }
+
       onSaved?.();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not save room.');
@@ -213,7 +368,7 @@ export default function RoomEditor({
       </label>
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="field-label">Room image</span>
+          <span className="field-label">Primary room image</span>
           {form.image_url && (
             <button
               type="button"
@@ -231,11 +386,108 @@ export default function RoomEditor({
           ) : (
             <span className="flex flex-col items-center gap-2 text-[#52645D]">
               <ImagePlus className="h-10 w-10 text-[#163D32]" />
-              <span className="text-xs font-bold uppercase tracking-wider">Choose image</span>
+              <span className="text-xs font-bold uppercase tracking-wider">Choose primary image</span>
             </span>
           )}
           <input type="file" accept="image/*" className="sr-only" onChange={(e) => chooseImage(e.target.files?.[0] ?? null)} />
         </label>
+        <input
+          type="url"
+          aria-label="Primary room image URL"
+          value={form.image_url.startsWith('blob:') ? '' : form.image_url}
+          onChange={(e) => {
+            if (objectUrlRef.current) {
+              URL.revokeObjectURL(objectUrlRef.current);
+              objectUrlRef.current = null;
+            }
+            setImageFile(null);
+            set('image_url', e.target.value);
+          }}
+          placeholder="Or paste an https:// or /images/... primary photo URL"
+          className="field-input !text-xs"
+        />
+      </div>
+
+      {/* Multi-Photo Gallery Section */}
+      <div className="space-y-3 rounded-2xl border border-[#E6DFD1] bg-[#F5F0E6]/45 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="field-label block">Additional Suite / Room Photos ({extraPhotos.length})</span>
+            <p className="text-[11px] text-[#52645D]">Extra photos appear in the guest room detail gallery.</p>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#163D32] px-3 py-2 text-xs font-bold text-[#F5F0E6] hover:bg-[#0F2D24]">
+            <Plus className="h-3.5 w-3.5 text-[#C5A46D]" aria-hidden="true" />
+            Add Gallery Photos
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              className="sr-only"
+              onChange={(e) => {
+                addExtraFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="flex gap-2">
+          <input
+            type="url"
+            aria-label="Add additional room photo URL"
+            value={extraUrlDraft}
+            onChange={(e) => setExtraUrlDraft(e.target.value)}
+            placeholder="Or paste extra photo URL (https:// or /images/...)"
+            className="field-input !py-2 !text-xs flex-1"
+          />
+          <button
+            type="button"
+            onClick={addExtraPhotoUrl}
+            className="rounded-xl border border-[#163D32]/20 bg-white px-3 py-2 text-xs font-bold text-[#163D32] hover:bg-[#EDE8DC]"
+          >
+            Add URL
+          </button>
+        </div>
+
+        {extraPhotos.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+            {extraPhotos.map((entry) => (
+              <div
+                key={entry.id}
+                className="group relative aspect-[4/3] overflow-hidden rounded-xl border border-[#E6DFD1] bg-white"
+              >
+                {isRenderableImageSrc(entry.previewUrl) ? (
+                  <Image
+                    src={entry.previewUrl}
+                    alt="Room gallery thumbnail"
+                    fill
+                    sizes="180px"
+                    unoptimized={entry.previewUrl.startsWith('blob:') || !isOptimizableImageSrc(entry.previewUrl)}
+                    className="object-cover"
+                  />
+                ) : null}
+                <div className="absolute inset-x-1 bottom-1 flex items-center justify-between gap-1">
+                  <button
+                    type="button"
+                    onClick={() => promoteExtraToPrimary(entry.id)}
+                    title="Set as primary cover photo"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#0F2D24]/85 px-2 py-1 text-[10px] font-bold text-[#C5A46D] hover:bg-[#0F2D24]"
+                  >
+                    <Star className="h-3 w-3" aria-hidden="true" /> Primary
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeExtraPhoto(entry.id)}
+                    aria-label="Remove gallery photo"
+                    className="rounded-lg bg-rose-700/90 p-1 text-white hover:bg-rose-800"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       <label className="block space-y-1.5">
         <span className="field-label">Amenities (comma separated)</span>
