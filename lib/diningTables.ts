@@ -14,6 +14,7 @@ export interface DiningTable {
   active_waiter?: string | null;
   guest_count?: number;
   occupied_since?: string | null;
+  updated_at?: string | null;
 }
 
 

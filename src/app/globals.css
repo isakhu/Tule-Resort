@@ -481,6 +481,27 @@ body {
     border: none !important;
     box-shadow: none !important;
   }
+
+  /* ── Dedicated print isolation for Table QR Tent Cards ── */
+  body.printing-table-qr-sheet * {
+    visibility: hidden;
+  }
+
+  body.printing-table-qr-sheet #printable-table-qr-sheet,
+  body.printing-table-qr-sheet #printable-table-qr-sheet * {
+    visibility: visible;
+  }
+
+  body.printing-table-qr-sheet #printable-table-qr-sheet {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 16px !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
 }
 
 /* ── Mobile usability baseline ───────────────────────────────── */

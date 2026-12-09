@@ -525,3 +525,39 @@ export function generateQrSvgUri(text: string, sizePx = 240): string {
   const svg = renderQrSvgString(cleanText, sizePx);
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
+
+/**
+ * Renders a high-contrast QR Code directly onto an offscreen canvas and exports a crisp PNG Data URL.
+ */
+export function generateQrPngDataUrl(text: string, sizePx = 720): string {
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!cleanText || typeof document === 'undefined') return '';
+
+  const matrix = createQrMatrix(cleanText);
+  const moduleCount = matrix.length;
+  const quietZone = 4;
+  const totalModules = moduleCount + quietZone * 2;
+  const scale = Math.max(4, Math.floor(sizePx / totalModules));
+  const canvasSize = totalModules * scale;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasSize;
+  canvas.height = canvasSize;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvasSize, canvasSize);
+
+  ctx.fillStyle = '#0B252C';
+  for (let r = 0; r < moduleCount; r++) {
+    for (let c = 0; c < moduleCount; c++) {
+      if (matrix[r][c]) {
+        ctx.fillRect((c + quietZone) * scale, (r + quietZone) * scale, scale, scale);
+      }
+    }
+  }
+
+  return canvas.toDataURL('image/png');
+}

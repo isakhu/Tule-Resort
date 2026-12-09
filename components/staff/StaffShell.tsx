@@ -329,7 +329,7 @@ export default function StaffShell({
   return (
     <div className="flex min-h-screen bg-[#F5F0E6] text-[#26312D]">
       {/* ─── SIDEBAR (Desktop) ─── */}
-      <aside className="hidden lg:flex w-64 flex-col bg-[#163D32] text-[#94A3B8] border-r border-[#163D32] shrink-0 select-none">
+      <aside className="hidden lg:flex w-64 flex-col bg-[#163D32] text-[#94A3B8] border-r border-[#163D32] shrink-0 select-none print:hidden">
         {/* Official Logo & Tagline */}
         <Link href="/staff/dashboard" className="p-5 pb-4 flex items-center gap-3 border-b border-[#163D32]/70 hover:opacity-95 transition-opacity">
           <div className="h-11 w-11 shrink-0 flex items-center justify-center rounded-xl bg-black/40 border border-white/10 overflow-hidden">
@@ -426,7 +426,7 @@ export default function StaffShell({
       {/* ─── MOBILE DRAWER OVERLAY ─── */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden flex"
+          className="fixed inset-0 z-50 lg:hidden flex print:hidden"
           role="dialog"
           aria-modal="true"
           aria-label="Staff navigation"
@@ -507,7 +507,7 @@ export default function StaffShell({
       {/* ─── MAIN CONTENT AREA ─── */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-gray-200 bg-white px-4 sm:px-6 shadow-xs">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-gray-200 bg-white px-4 sm:px-6 shadow-xs print:hidden">
           {/* Left: Mobile hamburger & Quick Jump Search */}
           <div className="flex items-center gap-3 sm:gap-4 flex-1 max-w-xl">
             <button
