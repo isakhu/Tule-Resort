@@ -502,6 +502,30 @@ body {
     background: #ffffff !important;
     box-shadow: none !important;
   }
+
+  /* ── Dedicated print isolation for Kitchen / Dispatch Order Tickets ── */
+  body.printing-order-ticket * {
+    visibility: hidden;
+  }
+
+  body.printing-order-ticket #printable-order-ticket,
+  body.printing-order-ticket #printable-order-ticket * {
+    visibility: visible;
+  }
+
+  body.printing-order-ticket #printable-order-ticket {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: 420px !important;
+    margin: 0 auto !important;
+    padding: 20px !important;
+    background: #ffffff !important;
+    color: #163D32 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
 }
 
 /* ── Mobile usability baseline ───────────────────────────────── */

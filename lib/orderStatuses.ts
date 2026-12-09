@@ -110,7 +110,8 @@ export function isDelayedInPreparation(
   createdAt: string | null | undefined,
   statusId?: number | null,
   statusName?: string | null,
-  thresholdMinutes = 35
+  thresholdMinutes = 35,
+  nowMs?: number
 ): boolean {
   if (!createdAt) return false;
   if (!isPreparingOrInProgressStatus(statusId, statusName)) {
@@ -118,7 +119,8 @@ export function isDelayedInPreparation(
   }
   const createdMs = new Date(createdAt).getTime();
   if (!Number.isFinite(createdMs)) return false;
-  const elapsedMinutes = (Date.now() - createdMs) / 60000;
+  const referenceNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const elapsedMinutes = (referenceNow - createdMs) / 60000;
   return elapsedMinutes > thresholdMinutes;
 }
 
@@ -126,13 +128,14 @@ export function classifyOrderBucket(
   statusId?: number | null,
   statusName?: string | null,
   createdAt?: string | null,
-  delayedThresholdMinutes = 35
+  delayedThresholdMinutes = 35,
+  nowMs?: number
 ): OrderDisplayBucket {
   if (isCancelledStatus(statusId, statusName)) return 'Cancelled';
   if (isCompletedStatus(statusId, statusName)) return 'Completed';
   if (isDeliveredStatus(statusId, statusName)) return 'Delivered';
   if (isReadyStatus(statusId, statusName)) return 'Ready';
-  if (isDelayedInPreparation(createdAt, statusId, statusName, delayedThresholdMinutes)) {
+  if (isDelayedInPreparation(createdAt, statusId, statusName, delayedThresholdMinutes, nowMs)) {
     return 'Delayed';
   }
   if (isPreparingOrInProgressStatus(statusId, statusName)) return 'In Progress';
