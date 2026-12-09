@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createSupabaseUserClient } from '@/lib/supabaseServer';
+import supabaseServer, { createSupabaseUserClient } from '@/lib/supabaseServer';
 import { requireModuleAccess } from '@/lib/staffAuth';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -30,12 +30,32 @@ export async function POST(
     const body = await req.json();
     const { paymentMethod, processedBy, paymentReference } = body ?? {};
 
-    // Forward the verified staff JWT so migration 032's auth.uid() guard passes
+    let resolvedProcessedBy =
+      typeof processedBy === 'string' ? processedBy.trim() : '';
+    const isGenericCashier =
+      !resolvedProcessedBy ||
+      resolvedProcessedBy === 'Front Desk Staff' ||
+      resolvedProcessedBy === 'Front Desk Cashier';
+
+    if (isGenericCashier && auth.userId) {
+      const { data: staffUser } = await supabaseServer
+        .from('users')
+        .select('full_name, email')
+        .eq('id', auth.userId)
+        .maybeSingle();
+      const realName =
+        staffUser?.full_name?.trim() || staffUser?.email?.trim() || '';
+      if (realName) {
+        resolvedProcessedBy = realName;
+      }
+    }
+
+    // Forward the verified staff JWT so migration 032/034 auth.uid() guard passes
     const userClient = createSupabaseUserClient(token);
     const { data, error } = await userClient.rpc('checkout_and_generate_receipt', {
       p_stay_id: stayId,
       p_payment_method: paymentMethod || 'pay_at_resort',
-      p_processed_by: processedBy || 'Front Desk Staff',
+      p_processed_by: resolvedProcessedBy || 'Front Desk Staff',
       p_payment_reference:
         paymentReference && typeof paymentReference === 'string'
           ? paymentReference.trim().toUpperCase()

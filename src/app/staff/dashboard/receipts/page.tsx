@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useId } from 'react';
+import { useState, useEffect, useCallback, useId, useMemo, useRef } from 'react';
 import {
   FileText,
   Plus,
@@ -14,10 +14,19 @@ import {
   CheckCircle,
   AlertTriangle,
   Search,
+  X,
 } from 'lucide-react';
 import supabase from '@/lib/supabaseClient';
 import { RESORT_BANK_ACCOUNTS } from '@/lib/resortAccounts';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+
+interface ReceiptItemRow {
+  id: string;
+  description: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+}
 
 interface Receipt {
   id: string;
@@ -129,7 +138,14 @@ export default function ReceiptsAndFolioPage() {
   const [processingCheckout, setProcessingCheckout] = useState(false);
   const [confirmCheckoutOpen, setConfirmCheckoutOpen] = useState(false);
   const [printingReceipt, setPrintingReceipt] = useState<Receipt | null>(null);
+  const [printingItems, setPrintingItems] = useState<ReceiptItemRow[]>([]);
+  const [printingReceiptId, setPrintingReceiptId] = useState<string | null>(null);
+  const [receiptSearch, setReceiptSearch] = useState('');
+  const [cashierName, setCashierName] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const receiptSearchId = useId();
+  const deepLinkedStayHandledRef = useRef(false);
+  const mountedRef = useRef(true);
 
   // Standalone Verify.ET tester state
   const [testRef, setTestRef] = useState('');
@@ -157,37 +173,103 @@ export default function ReceiptsAndFolioPage() {
   ];
   const beneficiaryName = RESORT_BANK_ACCOUNTS.telebirr.accountHolder;
 
+  const filteredReceipts = useMemo(() => {
+    const q = receiptSearch.trim().toLowerCase();
+    if (!q) return receipts;
+    return receipts.filter((r) =>
+      [
+        r.receipt_number,
+        r.guest_name,
+        r.room_number,
+        r.payment_reference,
+        r.payment_method,
+        r.processed_by,
+      ]
+        .filter((v): v is string => Boolean(v))
+        .some((v) => v.toLowerCase().includes(q)),
+    );
+  }, [receiptSearch, receipts]);
+
   useEffect(() => {
+    mountedRef.current = true;
     const handleAfterPrint = () => {
       document.body.classList.remove('printing-folio-receipt');
       setPrintingReceipt(null);
+      setPrintingItems([]);
     };
     window.addEventListener('afterprint', handleAfterPrint);
     return () => {
+      mountedRef.current = false;
       window.removeEventListener('afterprint', handleAfterPrint);
       document.body.classList.remove('printing-folio-receipt');
     };
   }, []);
 
-  const triggerScopedPrint = (receiptToPrint: Receipt) => {
-    setPrintingReceipt(receiptToPrint);
-    document.body.classList.add('printing-folio-receipt');
-    requestAnimationFrame(() => {
+  const triggerScopedPrint = async (receiptToPrint: Receipt, initialItems?: ReceiptItemRow[]) => {
+    if (printingReceiptId) return;
+    setPrintingReceiptId(receiptToPrint.id);
+    setPrintingItems(initialItems ?? []);
+
+    try {
+      if (!initialItems) {
+        const { data: itemsData, error: itemsErr } = await supabase
+          .from('receipt_items')
+          .select('id, description, quantity, unit_price, line_total')
+          .eq('receipt_id', receiptToPrint.id);
+
+        if (!mountedRef.current) return;
+        if (!itemsErr && Array.isArray(itemsData)) {
+          setPrintingItems(itemsData as ReceiptItemRow[]);
+        }
+      }
+
+      setPrintingReceipt(receiptToPrint);
+      document.body.classList.add('printing-folio-receipt');
       requestAnimationFrame(() => {
-        window.print();
+        requestAnimationFrame(() => {
+          if (mountedRef.current) {
+            window.print();
+          }
+        });
       });
-    });
+    } finally {
+      if (mountedRef.current) {
+        setPrintingReceiptId(null);
+      }
+    }
   };
 
-  // Load receipts and checked-in reservations
+  // Load receipts, current cashier identity, and checked-in reservations
   const loadData = useCallback(async () => {
+    // 0. Resolve authenticated staff cashier display name
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user && mountedRef.current) {
+      const { data: userProfile } = await supabase
+        .from('users')
+        .select('full_name, email')
+        .eq('id', user.id)
+        .maybeSingle();
+      const resolvedName =
+        (userProfile?.full_name as string | null | undefined)?.trim() ||
+        (userProfile?.email as string | null | undefined)?.trim() ||
+        user.email?.trim() ||
+        '';
+      if (resolvedName && mountedRef.current) {
+        setCashierName(resolvedName);
+      }
+    }
+
     // 1. Fetch receipts archive
     const { data: recData } = await supabase
       .from('resort_receipts')
       .select('*')
       .order('created_at', { ascending: false })
-      .limit(50);
-    setReceipts(recData ?? []);
+      .limit(100);
+    if (mountedRef.current) {
+      setReceipts(recData ?? []);
+    }
 
     // 2. Fetch active checked_in reservations
     const { data: staysData } = await supabase
@@ -200,13 +282,37 @@ export default function ReceiptsAndFolioPage() {
       ...s,
       room: Array.isArray(s.room) ? s.room[0] : s.room,
     }));
+    if (!mountedRef.current) return;
     setCheckedInStays(stays);
 
-    // Auto-select first stay if none selected
-    if (stays.length > 0 && !selectedStayId) {
-      setSelectedStayId(stays[0].id);
+    // 3. Respect ?stayId= deep link once on initial load, else keep valid selection or default to first stay
+    const deepLinkedStayId =
+      typeof window !== 'undefined' && !deepLinkedStayHandledRef.current
+        ? new URLSearchParams(window.location.search).get('stayId')?.trim() || ''
+        : '';
+    deepLinkedStayHandledRef.current = true;
+
+    if (deepLinkedStayId) {
+      const matchedStay = stays.find((s) => s.id === deepLinkedStayId);
+      if (matchedStay) {
+        setSelectedStayId(matchedStay.id);
+        setActiveTab('folio');
+      } else {
+        setFeedback({
+          type: 'error',
+          text: 'The linked reservation is not currently checked in, so its active folio could not be opened.',
+        });
+        setSelectedStayId(stays.length > 0 ? stays[0].id : null);
+      }
+      return;
     }
-  }, [selectedStayId]);
+
+    if (stays.length > 0) {
+      setSelectedStayId((prev) => (prev && stays.some((s) => s.id === prev) ? prev : stays[0].id));
+    } else {
+      setSelectedStayId(null);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -411,7 +517,7 @@ export default function ReceiptsAndFolioPage() {
         headers,
         body: JSON.stringify({
           paymentMethod,
-          processedBy: 'Front Desk Cashier',
+          processedBy: cashierName || undefined,
           paymentReference: checkoutPaymentRef.trim() || undefined,
         }),
       });
@@ -444,7 +550,7 @@ export default function ReceiptsAndFolioPage() {
 
   return (
     <div className="min-h-screen bg-[#F5F0E6] px-4 py-8 md:px-8 text-[#1A1A1A]">
-      <div className="mx-auto max-w-7xl space-y-6">
+      <div className="mx-auto max-w-7xl space-y-6 print:hidden">
         {/* Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#E6DFD1] pb-6">
           <div className="flex items-center gap-3">
@@ -612,26 +718,35 @@ export default function ReceiptsAndFolioPage() {
                         onClick={() => {
                           const prepaid = Number(folio.prepaid_amount ?? 0);
                           const balanceDue = Number(folio.balance_due ?? Math.max(0, folio.total - prepaid));
-                          triggerScopedPrint({
-                            id: `folio-${folio.stay.id}`,
-                            receipt_number: `PROFORMA-${folio.stay.booking_number}`,
-                            reservation_id: folio.stay.id,
-                            guest_name: folio.stay.guest_name,
-                            room_number: folio.stay.room_name,
-                            subtotal: folio.subtotal,
-                            service_charge_percent: folio.service_charge_percent,
-                            service_charge: folio.service_charge,
-                            tax_percent: folio.tax_percent,
-                            tax: folio.tax,
-                            total: folio.total,
-                            prepaid_amount: prepaid,
-                            balance_due: balanceDue,
-                            currency: folio.currency,
-                            payment_method: paymentMethod,
-                            payment_reference: checkoutPaymentRef.trim() || null,
-                            processed_by: 'Front Desk Preview',
-                            created_at: new Date().toISOString(),
-                          });
+                          void triggerScopedPrint(
+                            {
+                              id: `folio-${folio.stay.id}`,
+                              receipt_number: `PROFORMA-${folio.stay.booking_number}`,
+                              reservation_id: folio.stay.id,
+                              guest_name: folio.stay.guest_name,
+                              room_number: folio.stay.room_name,
+                              subtotal: folio.subtotal,
+                              service_charge_percent: folio.service_charge_percent,
+                              service_charge: folio.service_charge,
+                              tax_percent: folio.tax_percent,
+                              tax: folio.tax,
+                              total: folio.total,
+                              prepaid_amount: prepaid,
+                              balance_due: balanceDue,
+                              currency: folio.currency,
+                              payment_method: paymentMethod,
+                              payment_reference: checkoutPaymentRef.trim() || null,
+                              processed_by: cashierName || 'Front Desk Preview',
+                              created_at: new Date().toISOString(),
+                            },
+                            folio.charges.map((ch) => ({
+                              id: ch.id,
+                              description: ch.description,
+                              quantity: ch.quantity,
+                              unit_price: ch.unit_price,
+                              line_total: ch.amount,
+                            })),
+                          );
                         }}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD1] bg-white px-3 py-1.5 text-xs font-bold text-[#163D32] hover:bg-[#F5F0E6]"
                       >
@@ -922,11 +1037,39 @@ export default function ReceiptsAndFolioPage() {
         {/* ─── TAB 2: RECEIPTS ARCHIVE ─── */}
         {activeTab === 'receipts' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-[#163D32]">
-                Official Generated Receipts Archive
-              </span>
-              <span className="text-xs text-[#52645D] font-bold">{receipts.length} total receipts</span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-[#163D32]">
+                  Official Generated Receipts Archive
+                </span>
+                <p className="text-xs text-[#52645D] font-semibold mt-0.5">
+                  Showing {filteredReceipts.length} of {receipts.length} receipts
+                </p>
+              </div>
+              <div className="relative w-full sm:w-80">
+                <label htmlFor={receiptSearchId} className="sr-only">
+                  Search receipts by number, guest, room, or payment reference
+                </label>
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#52645D]" aria-hidden="true" />
+                <input
+                  id={receiptSearchId}
+                  type="text"
+                  value={receiptSearch}
+                  onChange={(e) => setReceiptSearch(e.target.value)}
+                  placeholder="Search receipt #, guest, room, ref..."
+                  className="w-full rounded-xl border border-[#E6DFD1] bg-white pl-9 pr-8 py-2 text-xs text-[#1A1A1A] focus:border-[#163D32] focus:outline-none"
+                />
+                {receiptSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setReceiptSearch('')}
+                    aria-label="Clear receipt search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#52645D] hover:text-[#163D32]"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="overflow-x-auto rounded-[2rem] bg-white border border-[#E6DFD1] shadow-sm">
@@ -944,14 +1087,16 @@ export default function ReceiptsAndFolioPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E6DFD1]">
-                  {receipts.length === 0 ? (
+                  {filteredReceipts.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="p-8 text-center text-[#52645D]">
-                        No receipts generated yet. Receipts will automatically appear here once guests check out.
+                        {receiptSearch.trim()
+                          ? 'No receipts match your search filter.'
+                          : 'No receipts generated yet. Receipts will automatically appear here once guests check out.'}
                       </td>
                     </tr>
                   ) : (
-                    receipts.map((r) => (
+                    filteredReceipts.map((r) => (
                       <tr key={r.id} className="hover:bg-[#F5F0E6]/45">
                         <td className="p-4 font-bold text-[#163D32] font-mono">{r.receipt_number}</td>
                         <td className="p-4">
@@ -983,12 +1128,17 @@ export default function ReceiptsAndFolioPage() {
                         <td className="p-4 text-center">
                           <button
                             type="button"
-                            onClick={() => triggerScopedPrint(r)}
-                            className="rounded-lg bg-[#F5F0E6] border border-[#E6DFD1] p-2 hover:bg-[#163D32]/10 transition"
+                            disabled={printingReceiptId === r.id}
+                            onClick={() => void triggerScopedPrint(r)}
+                            className="rounded-lg bg-[#F5F0E6] border border-[#E6DFD1] p-2 hover:bg-[#163D32]/10 transition disabled:opacity-50"
                             aria-label={`Print receipt ${r.receipt_number}`}
                             title="Print Receipt"
                           >
-                            <Printer className="h-4 w-4 text-[#163D32]" aria-hidden="true" />
+                            {printingReceiptId === r.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin text-[#163D32]" aria-hidden="true" />
+                            ) : (
+                              <Printer className="h-4 w-4 text-[#163D32]" aria-hidden="true" />
+                            )}
                           </button>
                         </td>
                       </tr>
@@ -1225,6 +1375,35 @@ export default function ReceiptsAndFolioPage() {
               </div>
             )}
           </div>
+
+          {printingItems.length > 0 && (
+            <div className="mb-5 overflow-hidden rounded-xl border border-[#E6DFD1]">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F5F0E6] text-[10px] uppercase tracking-wider text-[#52645D]">
+                  <tr>
+                    <th className="px-3 py-2 font-bold">Charge Description</th>
+                    <th className="px-3 py-2 text-center font-bold">Qty</th>
+                    <th className="px-3 py-2 text-right font-bold">Unit</th>
+                    <th className="px-3 py-2 text-right font-bold">Line Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E6DFD1]">
+                  {printingItems.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-3 py-2 font-medium text-[#1A1A1A]">{item.description}</td>
+                      <td className="px-3 py-2 text-center text-[#52645D]">{Number(item.quantity)}</td>
+                      <td className="px-3 py-2 text-right font-mono text-[#52645D]">
+                        {Number(item.unit_price).toLocaleString()}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono font-bold text-[#163D32]">
+                        {Number(item.line_total).toLocaleString()} {printingReceipt.currency}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div className="space-y-2 border-t border-b border-[#E6DFD1] py-4 text-xs">
             <div className="flex justify-between">
