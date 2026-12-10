@@ -8,14 +8,22 @@ export async function POST(req: Request) {
     if (!auth.ok) return NextResponse.json({ error: auth.error }, { status: auth.status ?? 401 });
 
     const body = await req.json();
-    const { userId, newPassword } = body;
-    if (!userId || !newPassword) {
-      return NextResponse.json({ error: 'userId and newPassword are required' }, { status: 400 });
+    const { userId, newPassword } = body ?? {};
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    const cleanPassword = typeof newPassword === 'string' ? newPassword : '';
+
+    if (!cleanUserId) {
+      return NextResponse.json({ error: 'Valid userId is required.' }, { status: 400 });
+    }
+    if (cleanPassword.length < 6) {
+      return NextResponse.json(
+        { error: 'New password must be at least 6 characters long.' },
+        { status: 400 }
+      );
     }
 
-    // Use Supabase Admin to update the user's password. This requires service role key.
-    const { data, error } = await supabaseServer.auth.admin.updateUserById(userId, {
-      password: newPassword,
+    const { data, error } = await supabaseServer.auth.admin.updateUserById(cleanUserId, {
+      password: cleanPassword,
     });
 
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
   Users,
   UserPlus,
@@ -12,10 +13,13 @@ import {
   Loader2,
   RefreshCw,
   PlusCircle,
-  MinusCircle
+  Pencil,
+  Search,
+  ArrowLeft,
+  X,
 } from 'lucide-react';
 import supabase from '@/lib/supabaseClient';
-import { PromptDialog } from '@/components/ui/ConfirmDialog';
+import { ConfirmDialog, PromptDialog } from '@/components/ui/ConfirmDialog';
 
 type UserRow = {
   id: string;
@@ -24,6 +28,7 @@ type UserRow = {
   role_id?: number | null;
   primary_department_id?: number | null;
   department_id?: number | null;
+  extra_department_ids?: number[];
 };
 
 type RoleOption = {
@@ -51,6 +56,26 @@ export default function AdminStaffManagement() {
   const [deptId, setDeptId] = useState<number | ''>('');
   const [actionDeptId, setActionDeptId] = useState<number | ''>('');
 
+  // Filters & Search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'all' | 'admin_manager' | 'staff'>('all');
+
+  // Edit staff modal state
+  const [editingUser, setEditingUser] = useState<UserRow | null>(null);
+  const [editFullName, setEditFullName] = useState('');
+  const [editRoleId, setEditRoleId] = useState<number | ''>('');
+  const [editDeptId, setEditDeptId] = useState<number | ''>('');
+  const [editSaving, setEditSaving] = useState(false);
+
+  // Confirm revoke modal state
+  const [pendingRevoke, setPendingRevoke] = useState<{
+    userId: string;
+    userLabel: string;
+    departmentId: number;
+    departmentName: string;
+  } | null>(null);
+  const [revokeBusy, setRevokeBusy] = useState(false);
+
   // Reset password modal state
   const [resetTarget, setResetTarget] = useState<{ userId: string; userEmail: string } | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
@@ -58,6 +83,12 @@ export default function AdminStaffManagement() {
   // Messages
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const searchInputId = useId();
+  const editModalTitleId = useId();
+  const editNameId = useId();
+  const editRoleSelectId = useId();
+  const editDeptSelectId = useId();
 
   const getToken = useCallback(async () => {
     const { data } = await supabase.auth.getSession();
@@ -113,6 +144,68 @@ export default function AdminStaffManagement() {
       void fetchUsers(true);
     });
   }, [loadMeta, fetchUsers]);
+
+  useEffect(() => {
+    if (!editingUser) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !editSaving) setEditingUser(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [editingUser, editSaving]);
+
+  function openEditModal(u: UserRow) {
+    setEditingUser(u);
+    setEditFullName(u.full_name ?? '');
+    setEditRoleId(u.role_id ?? '');
+    setEditDeptId(u.primary_department_id ?? u.department_id ?? '');
+  }
+
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingUser || !editRoleId) {
+      setErrorMsg('Please select a valid role.');
+      return;
+    }
+
+    setEditSaving(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
+    try {
+      const token = await getToken();
+      const res = await fetch('/api/admin/update-staff', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: token ? `Bearer ${token}` : '',
+        },
+        body: JSON.stringify({
+          userId: editingUser.id,
+          fullName: editFullName.trim() || null,
+          roleId: Number(editRoleId),
+          primaryDepartmentId: editDeptId ? Number(editDeptId) : null,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setSuccessMsg(`Updated profile and role for ${editingUser.email}.`);
+        setEditingUser(null);
+        await fetchUsers(true);
+      } else {
+        setErrorMsg(json.error || 'Could not update staff account.');
+      }
+    } catch {
+      setErrorMsg('Network error updating staff account.');
+    } finally {
+      setEditSaving(false);
+    }
+  }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -189,11 +282,8 @@ export default function AdminStaffManagement() {
     }
   }
 
-  async function handleRevoke(userId: string) {
-    if (!actionDeptId) {
-      setErrorMsg('Please select a department from the dropdown before revoking access.');
-      return;
-    }
+  async function executeRevoke(userId: string, departmentId: number, deptLabel: string) {
+    setRevokeBusy(true);
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -205,17 +295,20 @@ export default function AdminStaffManagement() {
           'Content-Type': 'application/json',
           Authorization: token ? `Bearer ${token}` : '',
         },
-        body: JSON.stringify({ userId, departmentId: Number(actionDeptId) }),
+        body: JSON.stringify({ userId, departmentId }),
       });
       const json = await res.json();
       if (res.ok && json.success) {
-        setSuccessMsg('Department access revoked.');
+        setSuccessMsg(`Revoked ${deptLabel} department access.`);
         await fetchUsers(true);
       } else {
         setErrorMsg(json.error || 'Failed to revoke department access.');
       }
     } catch {
       setErrorMsg('Network error while revoking access.');
+    } finally {
+      setRevokeBusy(false);
+      setPendingRevoke(null);
     }
   }
 
@@ -251,19 +344,61 @@ export default function AdminStaffManagement() {
     }
   }
 
-  const roleMap = new Map(roles.map((r) => [r.id, r.name]));
-  const deptMap = new Map(departments.map((d) => [d.id, d.name]));
+  const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r.name])), [roles]);
+  const deptMap = useMemo(() => new Map(departments.map((d) => [d.id, d.name])), [departments]);
+
+  const metrics = useMemo(() => {
+    let adminManagers = 0;
+    let deptStaff = 0;
+    let extraGrants = 0;
+    for (const u of users) {
+      const rName = (u.role_id ? roleMap.get(u.role_id) : '')?.toLowerCase() ?? '';
+      if (rName === 'admin' || rName === 'manager') adminManagers += 1;
+      else deptStaff += 1;
+      extraGrants += u.extra_department_ids?.length ?? 0;
+    }
+    return { total: users.length, adminManagers, deptStaff, extraGrants };
+  }, [users, roleMap]);
+
+  const filteredUsers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return users.filter((u) => {
+      const roleName = ((u.role_id ? roleMap.get(u.role_id) : null) || 'Staff').toLowerCase();
+      if (roleFilter === 'admin_manager' && roleName !== 'admin' && roleName !== 'manager') {
+        return false;
+      }
+      if (roleFilter === 'staff' && (roleName === 'admin' || roleName === 'manager')) {
+        return false;
+      }
+      if (!q) return true;
+      const primaryId = u.primary_department_id ?? u.department_id;
+      const primaryName = primaryId ? deptMap.get(primaryId) ?? '' : '';
+      const extraNames = (u.extra_department_ids ?? [])
+        .map((id) => deptMap.get(id) ?? '')
+        .join(' ');
+      return `${u.full_name ?? ''} ${u.email} ${roleName} ${primaryName} ${extraNames}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [users, searchQuery, roleFilter, roleMap, deptMap]);
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#163D32]/15 pb-5">
         <div>
+          <Link
+            href="/staff/dashboard"
+            className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#7A5A27] hover:text-[#163D32] mb-2"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Back to Dashboard
+          </Link>
           <h1 className="text-2xl font-black text-[#163D32] flex items-center gap-2.5">
             <Users className="h-7 w-7 text-[#7A5A27]" /> Staff & Roles Management
           </h1>
           <p className="text-sm text-[#52645D] mt-1">
-            Provision verified staff accounts and control department permissions across Tule Resort.
+            Provision verified staff accounts, edit roles, and manage cross-department permissions across Tule Resort.
           </p>
         </div>
         <button
@@ -275,17 +410,57 @@ export default function AdminStaffManagement() {
         </button>
       </div>
 
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="rounded-2xl border border-[#163D32]/15 bg-white p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#52645D]">Total Accounts</p>
+          <p className="mt-1 font-display text-2xl font-bold text-[#163D32]">{metrics.total}</p>
+        </div>
+        <div className="rounded-2xl border border-[#C5A46D]/40 bg-[#FFFDF8] p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-[#7A5A27]">Admins &amp; Managers</p>
+          <p className="mt-1 font-display text-2xl font-bold text-[#163D32]">{metrics.adminManagers}</p>
+        </div>
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">Department Staff</p>
+          <p className="mt-1 font-display text-2xl font-bold text-emerald-900">{metrics.deptStaff}</p>
+        </div>
+        <div className="rounded-2xl border border-sky-200 bg-sky-50/60 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-sky-900">Extra Dept Grants</p>
+          <p className="mt-1 font-display text-2xl font-bold text-sky-900">{metrics.extraGrants}</p>
+        </div>
+      </div>
+
       {/* Notifications */}
       {errorMsg && (
-        <div role="alert" className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-center gap-3 text-red-900 text-sm font-medium">
-          <AlertCircle className="h-5 w-5 shrink-0 text-red-600" />
-          <span>{errorMsg}</span>
+        <div role="alert" className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3 text-red-900 text-sm font-medium">
+          <span className="flex items-center gap-3">
+            <AlertCircle className="h-5 w-5 shrink-0 text-red-600" />
+            <span>{errorMsg}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            aria-label="Dismiss error"
+            className="rounded-lg p-1 text-red-700 hover:bg-red-100"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
       )}
       {successMsg && (
-        <div role="status" className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-3 text-emerald-950 text-sm font-medium">
-          <CheckCircle2 className="h-5 w-5 shrink-0 text-[#163D32]" />
-          <span>{successMsg}</span>
+        <div role="status" className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-emerald-950 text-sm font-medium">
+          <span className="flex items-center gap-3">
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-[#163D32]" />
+            <span>{successMsg}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setSuccessMsg(null)}
+            aria-label="Dismiss notification"
+            className="rounded-lg p-1 text-emerald-800 hover:bg-emerald-100"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -428,10 +603,64 @@ export default function AdminStaffManagement() {
 
       {/* Staff Directory Table */}
       <div className="bg-white rounded-2xl border border-[#163D32]/15 shadow-sm overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#163D32]/10 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-[#163D32]/10 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <h2 className="text-base font-bold text-[#163D32] flex items-center gap-2">
-            <Users className="h-4 w-4 text-[#7A5A27]" /> Active Staff Directory ({users.length})
+            <Users className="h-4 w-4 text-[#7A5A27]" /> Active Staff Directory ({filteredUsers.length}
+            {filteredUsers.length !== users.length ? ` of ${users.length}` : ''})
           </h2>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative w-full sm:w-64">
+              <label htmlFor={searchInputId} className="sr-only">
+                Search staff by name, email, role, or department
+              </label>
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#7A5A27]"
+                aria-hidden="true"
+              />
+              <input
+                id={searchInputId}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search name, email, dept..."
+                className="w-full rounded-xl border border-[#163D32]/20 bg-[#F5F0E6]/40 pl-9 pr-8 py-2 text-xs text-[#26312D] outline-none focus:border-[#163D32] focus:bg-white"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear staff search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#52645D] hover:text-[#163D32]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 rounded-xl border border-[#163D32]/15 bg-[#F5F0E6]/50 p-1 text-xs font-bold">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'admin_manager', label: 'Admins & Mgrs' },
+                  { id: 'staff', label: 'Staff' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRoleFilter(tab.id)}
+                  className={`rounded-lg px-2.5 py-1 transition-colors whitespace-nowrap ${
+                    roleFilter === tab.id
+                      ? 'bg-[#163D32] text-[#F5F0E6]'
+                      : 'text-[#52645D] hover:text-[#163D32]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         {loading ? (
@@ -439,9 +668,11 @@ export default function AdminStaffManagement() {
             <Loader2 className="h-6 w-6 animate-spin text-[#163D32]" />
             <p className="text-xs font-medium">Loading staff accounts...</p>
           </div>
-        ) : users.length === 0 ? (
+        ) : filteredUsers.length === 0 ? (
           <div className="p-12 text-center text-[#52645D]">
-            No staff records found. Provision a staff member above.
+            {users.length === 0
+              ? 'No staff records found. Provision a staff member above.'
+              : 'No staff members match your current search or role filter.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -450,15 +681,19 @@ export default function AdminStaffManagement() {
                 <tr>
                   <th className="py-3 px-6">Staff Member</th>
                   <th className="py-3 px-6">Role</th>
-                  <th className="py-3 px-6">Primary Department</th>
+                  <th className="py-3 px-6">Departments &amp; Extra Grants</th>
                   <th className="py-3 px-6 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#163D32]/10">
-                {users.map((u) => {
+                {filteredUsers.map((u) => {
                   const roleName = (u.role_id ? roleMap.get(u.role_id) : null) || 'Staff';
                   const deptIdVal = u.primary_department_id ?? u.department_id;
                   const deptName = deptIdVal ? deptMap.get(deptIdVal) : null;
+                  const extraIds = (u.extra_department_ids ?? []).filter((id) => id !== deptIdVal);
+                  const alreadyHasSelectedActionDept =
+                    Boolean(actionDeptId) &&
+                    (Number(actionDeptId) === deptIdVal || extraIds.includes(Number(actionDeptId)));
 
                   return (
                     <tr key={u.id} className="hover:bg-[#F5F0E6]/40 transition-colors">
@@ -482,32 +717,71 @@ export default function AdminStaffManagement() {
                       </td>
 
                       <td className="py-4 px-6">
-                        {deptName ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#163D32] bg-[#F5F0E6] px-2.5 py-1 rounded-lg border border-[#163D32]/10">
-                            <Building2 className="h-3 w-3 text-[#7A5A27]" />
-                            {deptName}
-                          </span>
-                        ) : (
-                          <span className="text-xs text-[#52645D] italic">Resort-wide (None)</span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {deptName ? (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#163D32] bg-[#F5F0E6] px-2.5 py-1 rounded-lg border border-[#163D32]/15">
+                              <Building2 className="h-3 w-3 text-[#7A5A27]" />
+                              {deptName}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-[#52645D] italic">
+                              {roleName.toLowerCase() === 'admin' || roleName.toLowerCase() === 'manager'
+                                ? 'Resort-wide'
+                                : 'No primary dept'}
+                            </span>
+                          )}
+
+                          {extraIds.map((extraId) => {
+                            const extraLabel = deptMap.get(extraId) || `Dept #${extraId}`;
+                            return (
+                              <span
+                                key={extraId}
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-sky-900 bg-sky-50 px-2 py-0.5 rounded-lg border border-sky-200"
+                              >
+                                +{extraLabel}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPendingRevoke({
+                                      userId: u.id,
+                                      userLabel: u.full_name || u.email,
+                                      departmentId: extraId,
+                                      departmentName: extraLabel,
+                                    })
+                                  }
+                                  aria-label={`Revoke ${extraLabel} from ${u.full_name || u.email}`}
+                                  title={`Revoke ${extraLabel}`}
+                                  className="rounded p-0.5 text-sky-700 hover:bg-sky-200 hover:text-sky-950"
+                                >
+                                  <X className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
                       </td>
 
                       <td className="py-4 px-6 text-right space-x-2 whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => void handleGrant(u.id)}
-                          title="Grant access to selected department"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#163D32] bg-[#F5F0E6] border border-[#163D32]/20 rounded-lg hover:bg-[#EDE8DC] transition-colors"
+                          onClick={() => openEditModal(u)}
+                          title="Edit name, role, and primary department"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#163D32] bg-white border border-[#163D32]/20 rounded-lg hover:bg-[#F5F0E6] transition-colors"
                         >
-                          <PlusCircle className="h-3.5 w-3.5" /> Grant Dept
+                          <Pencil className="h-3.5 w-3.5" /> Edit
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleRevoke(u.id)}
-                          title="Revoke access to selected department"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#7A5A27] bg-[#C5A46D]/15 border border-[#C5A46D]/40 rounded-lg hover:bg-[#C5A46D]/25 transition-colors"
+                          disabled={alreadyHasSelectedActionDept}
+                          onClick={() => void handleGrant(u.id)}
+                          title={
+                            alreadyHasSelectedActionDept
+                              ? 'User already has access to the selected department'
+                              : 'Grant access to selected department'
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#163D32] bg-[#F5F0E6] border border-[#163D32]/20 rounded-lg hover:bg-[#EDE8DC] transition-colors disabled:opacity-40"
                         >
-                          <MinusCircle className="h-3.5 w-3.5" /> Revoke Dept
+                          <PlusCircle className="h-3.5 w-3.5" /> Grant Dept
                         </button>
                         <button
                           type="button"
@@ -526,6 +800,138 @@ export default function AdminStaffManagement() {
           </div>
         )}
       </div>
+
+      {/* Edit Staff Modal */}
+      {editingUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F2D24]/60 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !editSaving) setEditingUser(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={editModalTitleId}
+            className="w-full max-w-md rounded-3xl border border-[#E6DFD1] bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[#E6DFD1] pb-3">
+              <div>
+                <h3 id={editModalTitleId} className="font-display text-lg font-semibold text-[#163D32]">
+                  Edit Staff Member
+                </h3>
+                <p className="text-xs font-mono text-[#52645D]">{editingUser.email}</p>
+              </div>
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditingUser(null)}
+                aria-label="Close edit modal"
+                className="rounded-lg p-1.5 text-[#52645D] hover:bg-[#F5F0E6] hover:text-[#163D32]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEdit} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor={editNameId} className="block text-xs font-bold uppercase tracking-wider text-[#52645D] mb-1">
+                  Full Name
+                </label>
+                <input
+                  id={editNameId}
+                  type="text"
+                  value={editFullName}
+                  onChange={(e) => setEditFullName(e.target.value)}
+                  placeholder="Full name"
+                  className="w-full rounded-xl border border-[#163D32]/20 bg-[#F5F0E6]/40 px-3.5 py-2.5 text-sm text-[#163D32] outline-none focus:border-[#163D32] focus:bg-white"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={editRoleSelectId} className="block text-xs font-bold uppercase tracking-wider text-[#52645D] mb-1">
+                  Role *
+                </label>
+                <select
+                  id={editRoleSelectId}
+                  required
+                  value={editRoleId}
+                  onChange={(e) => setEditRoleId(e.target.value ? Number(e.target.value) : '')}
+                  className="w-full rounded-xl border border-[#163D32]/20 bg-[#F5F0E6]/40 px-3.5 py-2.5 text-sm text-[#163D32] outline-none focus:border-[#163D32] focus:bg-white"
+                >
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor={editDeptSelectId} className="block text-xs font-bold uppercase tracking-wider text-[#52645D] mb-1">
+                  Primary Department
+                </label>
+                <select
+                  id={editDeptSelectId}
+                  value={editDeptId}
+                  onChange={(e) => setEditDeptId(e.target.value ? Number(e.target.value) : '')}
+                  className="w-full rounded-xl border border-[#163D32]/20 bg-[#F5F0E6]/40 px-3.5 py-2.5 text-sm text-[#163D32] outline-none focus:border-[#163D32] focus:bg-white"
+                >
+                  <option value="">None / Resort-wide</option>
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={() => setEditingUser(null)}
+                  className="rounded-xl border border-[#163D32]/20 px-4 py-2 text-xs font-bold text-[#52645D] hover:bg-[#F5F0E6]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="rounded-xl bg-[#163D32] hover:bg-[#0F2D24] px-5 py-2 text-xs font-bold text-[#F5F0E6] disabled:opacity-50"
+                >
+                  {editSaving ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(pendingRevoke)}
+        title="Revoke Department Access?"
+        description={
+          pendingRevoke
+            ? `Remove extra "${pendingRevoke.departmentName}" department permissions from ${pendingRevoke.userLabel}?`
+            : ''
+        }
+        confirmLabel="Revoke Access"
+        tone="danger"
+        busy={revokeBusy}
+        onCancel={() => {
+          if (!revokeBusy) setPendingRevoke(null);
+        }}
+        onConfirm={() => {
+          if (pendingRevoke) {
+            void executeRevoke(
+              pendingRevoke.userId,
+              pendingRevoke.departmentId,
+              pendingRevoke.departmentName
+            );
+          }
+        }}
+      />
 
       <PromptDialog
         open={Boolean(resetTarget)}
